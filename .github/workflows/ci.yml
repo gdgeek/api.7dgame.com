@@ -4,7 +4,7 @@ on:
   push:
     branches: ['**']  # 包括 feature/foo、codex/foo 等含斜杠的分支
   pull_request:
-    branches: [develop, main, publish]
+    branches: [develop, main, publish, test]
 
 # Serialize mutable branch/latest publishers. Remote-head checks fail stale
 # runs, but they are not a registry CAS: Task 5.1 Stage A still requires an
@@ -307,7 +307,8 @@ jobs:
       github.event_name == 'push' && (
         github.ref == 'refs/heads/publish' ||
         github.ref == 'refs/heads/main' ||
-        github.ref == 'refs/heads/develop'
+        github.ref == 'refs/heads/develop' ||
+        github.ref == 'refs/heads/test'
       )
     services:
       mysql:
