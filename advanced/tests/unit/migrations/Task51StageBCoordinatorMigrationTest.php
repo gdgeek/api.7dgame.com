@@ -300,7 +300,7 @@ final class Task51StageBCoordinatorMigrationTest extends TestCase
             'group: server-ci-${{ github.workflow }}-${{ github.ref }}',
             'cancel-in-progress: false',
             '--label "org.opencontainers.image.revision=${{ github.sha }}"',
-            'develop|main|publish) ;;',
+            'develop|main|publish|test) ;;',
             'git ls-remote --exit-code origin "${GITHUB_REF}"',
             '/var/www/html/advanced/GIT_COMMIT',
             'docker image inspect',

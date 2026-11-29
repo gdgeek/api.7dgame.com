@@ -52,7 +52,7 @@ final class ReleaseImageTagPolicyTest extends TestCase
         $this->assertSame(4, (int) file_get_contents($this->directory . '/head-reads'));
     }
 
-    public static function releaseBranches(): array { return [['develop'], ['main'], ['publish']]; }
+    public static function releaseBranches(): array { return [['develop'], ['main'], ['publish'], ['test']]; }
 
     #[DataProvider('failedRegistryProofs')]
     public function testRegistryOrHeadMismatchFailsBeforeReportingVerified(string $scenario): void
