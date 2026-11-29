@@ -43,6 +43,7 @@
 - `400`: password is required
 - `400`: no user
 - `400`: wrong password
+- `503`：使用 Identity 登录时，主 API 无法连接 Identity 或等待响应超时。
 
 ---
 

@@ -7,6 +7,7 @@ use yii\base\Component;
 use yii\web\BadRequestHttpException;
 use yii\web\ServerErrorHttpException;
 use yii\web\UnauthorizedHttpException;
+use common\components\security\ServiceUnavailableHttpException;
 use api\modules\v1\components\DeviceSnAuthContext;
 use api\modules\v1\exceptions\DeviceSnAuthenticationException;
 use Lcobucci\JWT\Validation\Constraint\SignedWith;
@@ -213,7 +214,7 @@ class IdentityProviderClient extends Component
 
         if ($raw === false || $error !== '') {
             Yii::warning('Identity provider transport failed: ' . $error, 'identity.auth');
-            throw new ServerErrorHttpException('Identity provider is unavailable.');
+            throw new ServiceUnavailableHttpException('Identity provider is unavailable.');
         }
 
         $decoded = json_decode((string)$raw, true);
