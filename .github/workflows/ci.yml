@@ -299,7 +299,7 @@ jobs:
             tests/integration/Task51StageBMySqlCasTest.php \
             --testdox --fail-on-skipped
 
-  # 阶段2: 构建 Docker 镜像（仅 publish / main / develop 分支）
+  # 阶段2: 构建 Docker 镜像（仅 publish / main / develop / test 分支）
   build:
     runs-on: ubuntu-latest
     needs: test
@@ -364,7 +364,7 @@ jobs:
           set -euo pipefail
           BRANCH_NAME=$(echo "${{ github.ref }}" | sed 's|refs/heads/||' | sed 's|/|-|g')
           case "${BRANCH_NAME}" in
-            develop|main|publish) ;;
+            develop|main|publish|test) ;;
             *) echo 'Unsupported release image tag.' >&2; exit 1 ;;
           esac
           TASK51_RELEASE_IMAGE="hkccr.ccs.tencentyun.com/gdgeek/api:${BRANCH_NAME}"
