@@ -250,7 +250,15 @@ final class DeviceSnAuthenticationTest extends TestCase
 
     public static function ineligibleDeviceAccounts(): array
     {
-        return ['disabled account' => [0, null], 'root' => [10, 'root'], 'admin' => [10, 'admin'], 'manager' => [10, 'manager']];
+        return [
+            'disabled account' => [0, null],
+            'root' => [10, 'root'],
+            'admin' => [10, 'admin'],
+            'manager' => [10, 'manager'],
+            'mixed-case root' => [10, 'RoOt'],
+            'padded admin' => [10, ' ADMIN '],
+            'mixed-case manager' => [10, 'Manager'],
+        ];
     }
 
     #[DataProvider('elevatedDefaultRoleViews')]

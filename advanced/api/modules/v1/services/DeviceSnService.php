@@ -33,7 +33,12 @@ class DeviceSnService
 
     public static function assertEligibleUser(User $user, ?array $roles = null): void
     {
-        if ((int)$user->status !== 10 || array_intersect(['root', 'admin', 'manager'], $roles ?? $user->roles)) {
+        $normalizedRoles = array_map(static function (string $role): string {
+            $asciiRole = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $role);
+            return strtolower(trim($asciiRole ?: $role));
+        }, $roles ?? $user->roles);
+
+        if ((int)$user->status !== 10 || array_intersect(['root', 'admin', 'manager'], $normalizedRoles)) {
             throw new UnauthorizedHttpException('This account is not eligible for device SN login.');
         }
     }

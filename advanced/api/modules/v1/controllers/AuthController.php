@@ -155,7 +155,8 @@ class AuthController extends \yii\rest\Controller
      *             @OA\Property(property="token", type="string", description="访问令牌")
      *         )
      *     ),
-     *     @OA\Response(response=400, description="登录失败")
+     *     @OA\Response(response=400, description="登录失败"),
+     *     @OA\Response(response=503, description="无法连接 Identity 登录服务")
      * )
      */
     public function actionLogin()
