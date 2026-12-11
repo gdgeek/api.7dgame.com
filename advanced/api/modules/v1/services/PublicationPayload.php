@@ -2,12 +2,14 @@
 
 namespace api\modules\v1\services;
 
+use api\modules\v1\helper\Meta2Resources;
 use api\modules\v1\models\Resource;
 use api\modules\v1\models\Space;
 use api\modules\v1\models\Verse;
 use Yii;
 use yii\db\Query;
 use yii\web\BadRequestHttpException;
+use yii\web\UnprocessableEntityHttpException;
 
 /** Single MVCC capture. Raw queries deliberately avoid AR afterFind writes and caches. */
 final class PublicationPayload
@@ -42,6 +44,7 @@ final class PublicationPayload
         foreach ($resourceRows as $row) {
             $resources[] = self::resource($row);
         }
+        self::assertResourceInitialization($metas, $resources);
         $resources = self::withBoundSubtitles((int) $verse->id, $resources);
         $managers = [];
         foreach (self::query('manager')->where(['verse_id' => $verse->id])->orderBy('id')->all() as $row) {
@@ -81,6 +84,37 @@ final class PublicationPayload
                     'resourceBytesArchived' => false, 'fileAccess' => 'resolve_current_authorized_file'],
             ],
         ];
+    }
+
+    /** Validate the resources referenced by the exact entity data being published. */
+    public static function assertResourceInitialization(array $metas, array $resources): void
+    {
+        $byId = array_column($resources, null, 'id');
+        $checked = [];
+        $issues = [];
+        foreach ($metas as $meta) {
+            $data = $meta['data'] ?? null;
+            // Legacy snapshots encode stored entity JSON strings again.
+            if (is_string($data)) {
+                $data = json_decode($data, true);
+            }
+            foreach (Meta2Resources::Handle($data) as $id) {
+                if (isset($checked[$id])) {
+                    continue;
+                }
+                $checked[$id] = true;
+                $resource = $byId[$id] ?? null;
+                $issue = $resource === null
+                    ? '素材不在场景快照中，请重新选择素材'
+                    : Resource::initializationIssue($resource['type'], $resource['info'] ?? null);
+                if ($issue !== null) {
+                    $issues[] = "素材 #{$id}（实体 #{$meta['id']}）：{$issue}";
+                }
+            }
+        }
+        if ($issues !== []) {
+            throw new UnprocessableEntityHttpException(implode('；', $issues));
+        }
     }
 
     public static function withBoundSubtitles(int $verseId, array $resources): array

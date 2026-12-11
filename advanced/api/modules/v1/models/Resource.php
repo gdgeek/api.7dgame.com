@@ -48,6 +48,7 @@ class Resource extends \yii\db\ActiveRecord
 
 {
     public const DEFAULT_POLYGEN_INFO = '{"size":{"x":1,"y":1,"z":1},"center":{"x":0,"y":0,"z":0},"anim":[],"faces":0}';
+    private const INITIALIZED_TYPES = ['picture', 'video', 'audio', 'polygen', 'voxel'];
 
     public ?bool $hasSubtitle = null;
 
@@ -70,15 +71,6 @@ class Resource extends \yii\db\ActiveRecord
     {
         return $this->leavesMediaType($this->getOldAttribute('type'))
             ? [$this->scenario => self::OP_UPDATE] : parent::transactions();
-    }
-
-    public function beforeValidate()
-    {
-        if ($this->type === 'polygen' && self::isEmptyInfo($this->info)) {
-            $this->info = self::DEFAULT_POLYGEN_INFO;
-        }
-
-        return parent::beforeValidate();
     }
 
     public function behaviors()
@@ -107,7 +99,8 @@ class Resource extends \yii\db\ActiveRecord
         return [
             [['name', 'type', 'file_id'], 'required'],
             [['author_id', 'updater_id', 'file_id', 'image_id'], 'integer'],
-            [['created_at','info'], 'safe'],
+            [['created_at'], 'safe'],
+            ['info', 'validateInitializationInfo', 'skipOnEmpty' => false],
             [['name', 'type', 'uuid'], 'string', 'max' => 255],
             [['uuid'], 'unique'],
             [['updater_id'], 'exist', 'skipOnError' => true, 'targetClass' => User::class, 'targetAttribute' => ['updater_id' => 'id']],
@@ -115,6 +108,108 @@ class Resource extends \yii\db\ActiveRecord
             [['file_id'], 'exist', 'skipOnError' => true, 'targetClass' => File::class, 'targetAttribute' => ['file_id' => 'id']],
             [['image_id'], 'exist', 'skipOnError' => true, 'targetClass' => File::class, 'targetAttribute' => ['image_id' => 'id']],
         ];
+    }
+
+    public function validateInitializationInfo(string $attribute): void
+    {
+        $type = (string) $this->type;
+        if (!in_array(strtolower(trim($type)), self::INITIALIZED_TYPES, true)) {
+            return;
+        }
+
+        $fileOrTypeChanged = $this->isAttributeChanged('file_id', false) || $this->isAttributeChanged('type');
+        $infoChanged = array_key_exists($attribute, $this->getDirtyAttributes([$attribute]));
+        if (!$this->isNewRecord && !$fileOrTypeChanged && !$infoChanged) {
+            return;
+        }
+        if (!$this->isNewRecord && $fileOrTypeChanged && !$infoChanged) {
+            $this->addError($attribute, 'Initialize the new file or resource type and provide its info.');
+            return;
+        }
+        $info = $this->$attribute;
+        $issue = self::initializationIssue($type, $info);
+        if ($issue !== null) {
+            $this->addError($attribute, $issue);
+        } elseif (is_array($info) || is_object($info)) {
+            $encoded = json_encode($info);
+            if ($encoded === false) {
+                $this->addError($attribute, 'Provide valid JSON for the resource info.');
+                return;
+            }
+            $this->$attribute = $encoded;
+        }
+    }
+
+    public static function initializationIssue(string $type, mixed $info): ?string
+    {
+        $type = strtolower(trim($type));
+        if (!in_array($type, self::INITIALIZED_TYPES, true)) {
+            return null;
+        }
+        $info = is_string($info) ? json_decode($info) : $info;
+        $metadata = (array) $info;
+        if ((!is_array($info) && !is_object($info)) || $metadata === []) {
+            return 'Initialize this resource and provide its info.';
+        }
+
+        $size = (array) ($metadata['size'] ?? []);
+        if (in_array($type, ['picture', 'video'], true)
+            && (!self::isPixelSize($size['x'] ?? null) || !self::isPixelSize($size['y'] ?? null))) {
+            return 'Provide the actual pixel width and height in info.size.';
+        }
+        if (in_array($type, ['audio', 'video'], true)) {
+            $length = $metadata['length'] ?? null;
+            if (!self::isFiniteNumber($length) || $length <= 0) {
+                return 'Provide the media duration in seconds in info.length.';
+            }
+        }
+        if (in_array($type, ['polygen', 'voxel'], true)) {
+            $center = (array) ($metadata['center'] ?? []);
+            foreach (['x', 'y', 'z'] as $axis) {
+                if (!self::isFiniteNumber($size[$axis] ?? null) || $size[$axis] < 0
+                    || !self::isFiniteNumber($center[$axis] ?? null)) {
+                    return 'Provide the measured model bounds and center in info.size and info.center.';
+                }
+            }
+            $placeholder = $type === 'polygen' && min($size['x'], $size['y'], $size['z']) == 1
+                && max($size['x'], $size['y'], $size['z']) == 1
+                && $center['x'] == 0 && $center['y'] == 0 && $center['z'] == 0
+                && in_array($metadata['faces'] ?? null, [0, 0.0], true) && ($metadata['anim'] ?? null) === [];
+            if (max($size['x'], $size['y'], $size['z']) <= 0 || $placeholder) {
+                return 'Process the model and provide the measured bounds instead of placeholder info.';
+            }
+        }
+        return null;
+    }
+
+    public static function initializationIssues(array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+        $resources = self::find()->select(['id', 'type', 'info'])->where(['id' => $ids])->asArray()->indexBy('id')->all();
+        $infoColumn = self::getTableSchema()->getColumn('info');
+        $issues = [];
+        foreach ($ids as $id) {
+            $resource = $resources[$id] ?? null;
+            $issue = $resource === null
+                ? 'Select an existing resource.'
+                : self::initializationIssue((string) $resource['type'], $infoColumn->phpTypecast($resource['info']));
+            if ($issue !== null) {
+                $issues[$id] = $issue;
+            }
+        }
+        return $issues;
+    }
+
+    private static function isFiniteNumber(mixed $value): bool
+    {
+        return (is_int($value) || is_float($value)) && is_finite($value);
+    }
+
+    private static function isPixelSize(mixed $value): bool
+    {
+        return self::isFiniteNumber($value) && $value > 0 && $value <= 2147483647 && floor($value) === (float) $value;
     }
 
     /**

@@ -23,6 +23,7 @@ use yii\rest\ActiveController;
 use yii\web\BadRequestHttpException;
 use yii\web\ForbiddenHttpException;
 use yii\web\NotFoundHttpException;
+use yii\web\UnprocessableEntityHttpException;
 use api\modules\v1\models\Tags;
 use api\modules\v1\models\VerseTags;
 use yii\base\Exception;
@@ -508,7 +509,8 @@ class VerseController extends ActiveController
      * @OA\Response(response=200, description="保存成功，返回场景及 serverRevision"),
      * @OA\Response(response=400, description="跨作者请求含非白名单字段、缺少可修改字段或字段校验失败"),
      * @OA\Response(response=401, description="未认证"), @OA\Response(response=403, description="既无场景编辑权限也非 root"),
-     * @OA\Response(response=404, description="场景不存在"), @OA\Response(response=409, description="写入版本冲突"))
+     * @OA\Response(response=404, description="场景不存在"), @OA\Response(response=409, description="写入版本冲突"),
+     * @OA\Response(response=422, description="新增实体引用了未初始化或缺失的资源"))
      */
     public function actionUpdate($id)
     {
@@ -527,6 +529,9 @@ class VerseController extends ActiveController
                 $model->load($attributes, '');
                 $model->author_id = $authorId;
                 if (!$model->save()) {
+                    if ($model->hasErrors('data')) {
+                        throw new UnprocessableEntityHttpException($model->getFirstError('data'));
+                    }
                     throw new \yii\web\BadRequestHttpException('Invalid editor data; nothing was saved');
                 }
                 if (!$model->refresh()) {
@@ -915,7 +920,8 @@ class VerseController extends ActiveController
      *     ),
      *     @OA\Response(response=400, description="请求错误"),
      *     @OA\Response(response=401, description="未授权"),
-     *     @OA\Response(response=404, description="Verse 不存在")
+     *     @OA\Response(response=404, description="Verse 不存在"),
+     *     @OA\Response(response=422, description="场景引用的素材缺少必需的初始化信息")
      * )
      */
     public function actionTakePhoto($id)

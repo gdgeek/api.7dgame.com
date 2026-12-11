@@ -551,7 +551,8 @@ class SystemController extends Controller
      * @OA\Parameter(name="verse_id", in="query", required=true, @OA\Schema(type="integer", minimum=1)),
      * @OA\Response(response=200, description="已保存的场景快照"), @OA\Response(response=400, description="场景 ID 无效或内容为空"),
      * @OA\Response(response=401, description="未认证"), @OA\Response(response=403, description="没有场景编辑权限"),
-     * @OA\Response(response=404, description="场景不存在"))
+     * @OA\Response(response=404, description="场景不存在"),
+     * @OA\Response(response=422, description="场景引用的素材缺少必需的初始化信息"))
      */
     public function actionTakePhoto($verse_id)
     {

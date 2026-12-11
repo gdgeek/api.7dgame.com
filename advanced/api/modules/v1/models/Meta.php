@@ -90,13 +90,24 @@ class Meta extends \yii\db\ActiveRecord
         return [
             [['author_id', 'updater_id', 'image_id', 'prefab'], 'integer'],
             [['created_at', 'updated_at'], 'safe'],
-            [['info', 'data', 'events'], 'safe'],
+            [['info', 'events'], 'safe'],
+            ['data', 'validateAddedResources'],
             [['uuid', 'title'], 'string', 'max' => 255],
             [['uuid'], 'unique'],
             [['author_id'], 'exist', 'skipOnError' => true, 'targetClass' => User::class, 'targetAttribute' => ['author_id' => 'id']],
             [['image_id'], 'exist', 'skipOnError' => true, 'targetClass' => File::class, 'targetAttribute' => ['image_id' => 'id']],
             [['updater_id'], 'exist', 'skipOnError' => true, 'targetClass' => User::class, 'targetAttribute' => ['updater_id' => 'id']],
         ];
+    }
+
+    public function validateAddedResources(string $attribute): void
+    {
+        $current = \api\modules\v1\helper\Meta2Resources::countReferences($this->$attribute);
+        $previous = \api\modules\v1\helper\Meta2Resources::countReferences($this->getOldAttribute($attribute));
+        $added = array_keys(array_filter($current, static fn (int $count, int $id): bool => $count > ($previous[$id] ?? 0), ARRAY_FILTER_USE_BOTH));
+        foreach (Resource::initializationIssues($added) as $id => $issue) {
+            $this->addError($attribute, "Resource #{$id}: {$issue}");
+        }
     }
     public function refreshResources()
     {
@@ -249,12 +260,7 @@ class Meta extends \yii\db\ActiveRecord
     }
     public function getResourceIds()
     {
-        $data = $this->data;
-        // 如果 data 是 JSON 字符串，解码为数组
-        if (is_string($data)) {
-            $data = json_decode($data, true);
-        }
-        return \api\modules\v1\helper\Meta2Resources::Handle($data);
+        return \api\modules\v1\helper\Meta2Resources::Handle($this->data);
     }
 
     public function getResources()

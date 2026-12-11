@@ -4,92 +4,69 @@ namespace api\modules\v1\helper;
 
 class Meta2Resources
 {
-    public static function HandleAddon($addon, &$resources)
+    private const LEGACY_FIELDS = [
+        'polygen' => 'polygen',
+        'voxel' => 'voxel',
+        'picture' => 'picture',
+        'video' => 'video',
+        'sound' => 'sound',
+    ];
+
+    public static function Handle(mixed $data): array
     {
-        $resource = null;
-        if (!empty($addon['parameters']['resource'])) {
-            $resource = $addon['parameters']['resource'];
-        } else {
-            switch ($addon['type']) {
-                case 'ImageTarget':
-                    $resource = $addon['parameters']['picture'];
-                    break;
-            }
-        }
-
-
-        if (!empty($resource) && !in_array($resource, $resources)) {
-            array_push($resources, $resource);
-        }
-
-    
-        return $resources;
+        return array_keys(self::countReferences($data));
     }
-    public static function HandleNode($node, &$resources)
-    {
-        $resource = null;
 
-        if (!isset($node['type'])) {
+    public static function countReferences(mixed $data): array
+    {
+        if (is_string($data)) {
+            $data = json_decode($data, true);
+        }
+        if (!is_array($data)) {
+            return [];
+        }
+
+        $counts = [];
+        self::countNode($data, $counts);
+        $addons = $data['children']['addons'] ?? null;
+        foreach (is_array($addons) ? $addons : [] as $addon) {
+            if (!is_array($addon)) {
+                continue;
+            }
+            $resource = $addon['parameters']['resource'] ?? null;
+            if (empty($resource) && ($addon['type'] ?? null) === 'ImageTarget') {
+                $resource = $addon['parameters']['picture'] ?? null;
+            }
+            self::countResource($resource, $counts);
+        }
+        return $counts;
+    }
+
+    private static function countNode(array $node, array &$counts): void
+    {
+        if (!is_string($node['type'] ?? null)) {
             return;
         }
-        if (isset($node['parameters']['resource'])) {
-            $resource = $node['parameters']['resource'];
-        } else {
-            switch (strtolower($node['type'])) {
-                case 'polygen':
-                    if (isset($node['parameters']['polygen'])) {
-                        $resource = $node['parameters']['polygen'];
-                    }
+        $legacyField = self::LEGACY_FIELDS[strtolower($node['type'])] ?? null;
+        $resource = $node['parameters']['resource'] ?? ($legacyField === null ? null : ($node['parameters'][$legacyField] ?? null));
+        self::countResource($resource, $counts);
 
-                    break;
-                case 'voxel':
-                    if (isset($node['parameters']['voxel'])) {
-                        $resource = $node['parameters']['voxel'];
-                    }
-
-                    break;
-                case 'picture':
-                    if (isset($node['parameters']['picture'])) {
-                        $resource = $node['parameters']['picture'];
-                    }
-                    break;
-                case 'video':
-                    if (isset($node['parameters']['video'])) {
-                        $resource = $node['parameters']['video'];
-                    }
-                    break;
-                case 'sound':
-                    if (isset($node['parameters']['sound'])) {
-                        $resource = $node['parameters']['sound'];
-                    }
-                    break;
+        $entities = $node['children']['entities'] ?? null;
+        foreach (is_array($entities) ? $entities : [] as $entity) {
+            if (is_array($entity)) {
+                self::countNode($entity, $counts);
             }
         }
-
-        if ($resource != null && !in_array($resource, $resources)) {
-            array_push($resources, $resource);
-        }
-
-        if (!empty($node['children']['entities'])) {
-            foreach ($node['children']['entities'] as $entity) {
-                self::HandleNode($entity, $resources);
-            }
-        }
-        return $resources;
     }
-    public static function Handle($data)
+
+    private static function countResource(mixed $resource, array &$counts): void
     {
-
-        $resources = [];
-
-        self::HandleNode($data, $resources);
-
-        if (!empty($data['children']['addons'])){
-            foreach ($data['children']['addons'] as $addon) {
-                self::HandleAddon($addon, $resources);
-            }
+        if (!is_int($resource) && !is_string($resource)) {
+            return;
         }
-        return $resources;
-
+        $id = filter_var($resource, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($id !== false) {
+            $counts[$id] = ($counts[$id] ?? 0) + 1;
+        }
     }
 }

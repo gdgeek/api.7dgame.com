@@ -179,7 +179,8 @@ class MetaController extends ActiveController
      *     ),
      *     @OA\Response(response=400, description="请求错误"),
      *     @OA\Response(response=401, description="未授权"),
-     *     @OA\Response(response=404, description="Meta 不存在")
+     *     @OA\Response(response=404, description="Meta 不存在"),
+     *     @OA\Response(response=422, description="新增节点引用了未初始化或缺失的资源")
      * )
      */
     public function actionUpdate($id)
@@ -193,6 +194,9 @@ class MetaController extends ActiveController
                 $model->author_id = $authorId;
                 $model->prefab = 0;
                 if (!$model->save()) {
+                    if ($model->hasErrors('data')) {
+                        throw new \yii\web\UnprocessableEntityHttpException($model->getFirstError('data'));
+                    }
                     throw new \yii\web\BadRequestHttpException('Invalid editor data; nothing was saved');
                 }
                 if (!$model->refresh()) {
@@ -248,7 +252,8 @@ class MetaController extends ActiveController
      *         @OA\JsonContent(ref="#/components/schemas/Meta")
      *     ),
      *     @OA\Response(response=400, description="请求错误"),
-     *     @OA\Response(response=401, description="未授权")
+     *     @OA\Response(response=401, description="未授权"),
+     *     @OA\Response(response=422, description="节点引用了未初始化或缺失的资源")
      * )
      */
     // Optional UUID Idempotency-Key enables transactional create/receipt; no header retains the legacy API.
@@ -264,9 +269,11 @@ class MetaController extends ActiveController
         $model->prefab = 0;
         if ($model->save()) {
             return $model;
-        } else {
-            return $model->errors;
         }
+        if ($model->hasErrors('data')) {
+            throw new \yii\web\UnprocessableEntityHttpException($model->getFirstError('data'));
+        }
+        return $model->errors;
     }
 
     /**
