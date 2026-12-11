@@ -232,9 +232,9 @@ class Snapshot extends \yii\db\ActiveRecord
         }, $verse->getMetas()->all());
 
 
-        $snapshot->resources = PublicationPayload::withBoundSubtitles(
-            (int) $verse->id, self::jsonReadyValue($verse->getResources())
-        );
+        $resources = self::jsonReadyValue($verse->getResources());
+        PublicationPayload::assertResourceInitialization($snapshot->metas, $resources);
+        $snapshot->resources = PublicationPayload::withBoundSubtitles((int) $verse->id, $resources);
         $snapshot->space = self::buildSpaceSnapshot($verse->space);
         return $snapshot;
     }

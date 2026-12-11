@@ -2,6 +2,7 @@
 
 namespace api\modules\v1\models;
 
+use api\modules\v1\helper\Meta2Resources;
 use api\modules\v1\models\File;
 use api\modules\v1\models\User;
 use api\modules\v1\models\Tags;
@@ -226,13 +227,54 @@ class Verse extends \yii\db\ActiveRecord
         return [
             [['name'], 'required'],
             [['author_id', 'updater_id', 'image_id'], 'integer'],
-            [['created_at', 'updated_at', 'info', 'data'], 'safe'],
+            [['created_at', 'updated_at', 'info'], 'safe'],
+            ['data', 'validateAddedModules'],
             [['name', 'uuid', 'description'], 'string', 'max' => 255],
             [['uuid'], 'unique'],
             [['author_id'], 'exist', 'skipOnError' => true, 'targetClass' => User::className(), 'targetAttribute' => ['author_id' => 'id']],
             [['image_id'], 'exist', 'skipOnError' => true, 'targetClass' => File::className(), 'targetAttribute' => ['image_id' => 'id']],
             [['updater_id'], 'exist', 'skipOnError' => true, 'targetClass' => User::className(), 'targetAttribute' => ['updater_id' => 'id']],
         ];
+    }
+
+    public function validateAddedModules(string $attribute): void
+    {
+        $current = self::countMetaIds($this->$attribute);
+        $previous = self::countMetaIds($this->getOldAttribute($attribute));
+        $added = array_keys(array_filter($current, static fn (int $count, int $id): bool => $count > ($previous[$id] ?? 0), ARRAY_FILTER_USE_BOTH));
+        if ($added === []) {
+            return;
+        }
+
+        $metas = Meta::find()->select(['id', 'data'])->where(['id' => $added])->asArray()->all();
+        $dataColumn = Meta::getTableSchema()->getColumn('data');
+        $resourceIdsByMeta = [];
+        $allResourceIds = [];
+        foreach ($metas as $meta) {
+            $references = Meta2Resources::countReferences($dataColumn->phpTypecast($meta['data']));
+            $resourceIdsByMeta[$meta['id']] = $references;
+            $allResourceIds += $references;
+        }
+        $issues = Resource::initializationIssues(array_keys($allResourceIds));
+        foreach ($resourceIdsByMeta as $metaId => $references) {
+            foreach (array_intersect_key($issues, $references) as $resourceId => $issue) {
+                $this->addError($attribute, "Entity #{$metaId}, Resource #{$resourceId}: {$issue}");
+            }
+        }
+    }
+
+    private static function countMetaIds(mixed $data): array
+    {
+        $counts = [];
+        foreach (self::readMetaIds($data) as $value) {
+            if (is_int($value) || is_string($value) && ctype_digit($value)) {
+                $id = (int) $value;
+                if ($id > 0) {
+                    $counts[$id] = ($counts[$id] ?? 0) + 1;
+                }
+            }
+        }
+        return $counts;
     }
     public function getServerRevision(): string
     {
@@ -388,17 +430,20 @@ class Verse extends \yii\db\ActiveRecord
 
     public function getMetaIds()
     {
-        $data = $this->data;
-        // 如果 data 是 JSON 字符串，解码为数组
+        return self::readMetaIds($this->data);
+    }
+
+    private static function readMetaIds(mixed $data): array
+    {
         if (is_string($data)) {
             $data = json_decode($data, true);
         }
-        if (!isset($data['children']) || !isset($data['children']['modules'])) {
-            return [];
-        }
-        return array_map(function ($item) {
-            return $item['parameters']['meta_id'] ?? null;
-        }, is_array($data['children']['modules']) ? $data['children']['modules'] : []);
+        $children = (array) (((array) $data)['children'] ?? []);
+        $modules = $children['modules'] ?? [];
+        return array_map(static function ($item) {
+            $parameters = (array) (((array) $item)['parameters'] ?? []);
+            return $parameters['meta_id'] ?? null;
+        }, is_array($modules) ? $modules : []);
     }
 
 

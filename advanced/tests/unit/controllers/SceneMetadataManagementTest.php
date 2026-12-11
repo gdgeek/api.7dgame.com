@@ -50,7 +50,7 @@ final class SceneMetadataManagementTest extends TestCase
             'verse' => 'id INTEGER PRIMARY KEY, author_id INTEGER, updater_id INTEGER, name TEXT, description TEXT, image_id INTEGER, uuid TEXT, data TEXT, info TEXT, created_at TEXT, updated_at TEXT',
             'verse_code' => 'id INTEGER PRIMARY KEY, verse_id INTEGER, blockly TEXT, lua TEXT, js TEXT',
             'verse_meta' => 'id INTEGER PRIMARY KEY, verse_id INTEGER, meta_id INTEGER',
-            'meta' => 'id INTEGER PRIMARY KEY',
+            'meta' => 'id INTEGER PRIMARY KEY, data TEXT',
             'group_verse' => 'group_id INTEGER, verse_id INTEGER',
             'group_user' => 'group_id INTEGER, user_id INTEGER',
             'property' => 'id INTEGER PRIMARY KEY, key TEXT',

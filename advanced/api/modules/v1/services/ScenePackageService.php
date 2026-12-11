@@ -17,6 +17,7 @@ use common\components\UuidHelper;
 use Yii;
 use yii\base\Component;
 use yii\web\NotFoundHttpException;
+use yii\web\UnprocessableEntityHttpException;
 
 /**
  * 场景包服务层
@@ -198,7 +199,7 @@ class ScenePackageService extends Component
                         'fileId' => $fileId,
                         'name' => $res['name'],
                         'type' => $res['type'],
-                        'info' => $res['info'],
+                        'info' => $res['info'] ?? null,
                         'image' => $res['image'] ?? null,
                     ];
                     if (isset($res['id'])) {
@@ -246,10 +247,14 @@ class ScenePackageService extends Component
                 $resource->uuid = UuidHelper::uuid();
                 $resource->name = $this->buildImportName($mapping['name']);
                 $resource->type = $mapping['type'];
-                $resource->info = $mapping['info'];
+                $resource->info = $mapping['info'] ?? null;
                 $resource->file_id = $mapping['fileId'];
 
                 if (!$resource->save()) {
+                    if ($resource->hasErrors('info')) {
+                        $issue = $resource->getFirstError('info');
+                        throw new UnprocessableEntityHttpException("Resource {$resource->name}: {$issue}");
+                    }
                     throw new \Exception('Failed to create Resource: ' . json_encode($resource->getErrors()));
                 }
 

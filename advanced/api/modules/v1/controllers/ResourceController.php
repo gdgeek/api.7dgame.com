@@ -75,6 +75,15 @@ class ResourceController extends ActiveController
         return $actions;
     }
 
+    /**
+     * @OA\Post(
+     *     path="/v1/resources",
+     *     summary="创建资源",
+     *     tags={"Resource"},
+     *     @OA\Response(response=201, description="资源已创建"),
+     *     @OA\Response(response=422, description="缺少素材初始化信息或数据无效")
+     * )
+     */
     public function actionCreate()
     {
         $model = new Resource();
@@ -149,6 +158,16 @@ class ResourceController extends ActiveController
         }
     }
 
+    /**
+     * @OA\Put(
+     *     path="/v1/resources/{id}",
+     *     summary="更新资源",
+     *     tags={"Resource"},
+     *     @OA\Parameter(name="id", in="path", required=true, @OA\Schema(type="integer")),
+     *     @OA\Response(response=200, description="资源已更新"),
+     *     @OA\Response(response=422, description="缺少素材初始化信息或数据无效")
+     * )
+     */
     public function actionUpdate($id)
     {
         $model = Resource::findOne($id);
@@ -158,12 +177,20 @@ class ResourceController extends ActiveController
 
         $this->checkAccess('update', $model);
         $authorId = $model->author_id;
-        $model->load(Yii::$app->request->bodyParams, '');
+        $body = Yii::$app->request->bodyParams;
+        $model->load($body, '');
+        if (array_key_exists('info', $body)) {
+            // A replacement file can have the same measured dimensions as its predecessor.
+            $model->markAttributeDirty('info');
+        }
         $model->author_id = $authorId;
         $this->ensureOwnedFiles($model);
 
-        if ($model->save() === false && !$model->hasErrors()) {
-            throw new ServerErrorHttpException('Failed to update the resource');
+        if (!$model->save()) {
+            if (!$model->hasErrors()) {
+                throw new ServerErrorHttpException('Failed to update the resource');
+            }
+            Yii::$app->response->statusCode = 422;
         }
 
         return $model;

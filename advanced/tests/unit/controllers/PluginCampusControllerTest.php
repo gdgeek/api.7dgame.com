@@ -416,7 +416,7 @@ final class PluginCampusControllerTest extends TestCase
             'size' => 128,
             'resource_name' => 'Campus Uploaded Resource',
             'resource_type' => 'polygen',
-            'info' => '{"source":"test"}',
+            'info' => '{"size":{"x":2,"y":1,"z":1},"center":{"x":0,"y":0,"z":0},"source":"test"}',
         ]);
 
         $file = File::findOne($created['file_id']);
@@ -430,7 +430,7 @@ final class PluginCampusControllerTest extends TestCase
             'size' => 128,
             'resource_name' => 'Campus Uploaded Resource Copy',
             'resource_type' => 'polygen',
-            'info' => '{"source":"test"}',
+            'info' => '{"size":{"x":2,"y":1,"z":1},"center":{"x":0,"y":0,"z":0},"source":"test"}',
         ]);
 
         $this->assertNotNull($file);

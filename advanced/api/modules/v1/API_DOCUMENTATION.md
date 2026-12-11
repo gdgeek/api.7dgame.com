@@ -543,6 +543,10 @@ Authorization: Bearer {accessToken}
 - `PUT /v1/resource/update?id={id}`: 更新资源
 - `DELETE /v1/resource/delete?id={id}`: 删除资源
 
+创建图片、视频、音频、GLB 或体素资源时，客户端须随文件提供 `info`。图片需要实际像素尺寸 `size.x/y`，视频还需要时长 `length`，音频需要时长 `length`。GLB 和体素需要预处理得到的 `size.x/y/z` 和 `center.x/y/z`。替换原文件或修改资源类型时须提交相应的新 `info`。缺少或无效的初始化信息返回 HTTP 422，校验错误位于 `info` 字段。
+
+实体保存时会校验新增的资源引用，场景保存时也会检查新增实体及其资源引用。资源缺失或初始化信息无效时返回 HTTP 422，并附资源 ID 及可修复的问题。
+
 ---
 
 ## 文件管理 (File)
