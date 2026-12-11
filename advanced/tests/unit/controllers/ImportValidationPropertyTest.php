@@ -300,7 +300,8 @@ class ImportValidationPropertyTest extends TestCase
      */
     public function testRejectsResourceFileMappingWithMissingRequiredField(): void
     {
-        $mappingRequiredFields = ['originalUuid', 'fileId', 'name', 'type', 'info'];
+        // Resource initialization is type-aware and checked by the import service.
+        $mappingRequiredFields = ['originalUuid', 'fileId', 'name', 'type'];
 
         $this
             ->limitTo(25)
@@ -368,7 +369,7 @@ class ImportValidationPropertyTest extends TestCase
      */
     public function testRejectsResourceFileMappingWithEmptyRequiredField(): void
     {
-        $mappingRequiredFields = ['originalUuid', 'fileId', 'name', 'type', 'info'];
+        $mappingRequiredFields = ['originalUuid', 'fileId', 'name', 'type'];
 
         $this
             ->limitTo(25)
@@ -427,7 +428,6 @@ class ImportValidationPropertyTest extends TestCase
             ['section' => 'resourceFileMappings', 'field' => 'fileId'],
             ['section' => 'resourceFileMappings', 'field' => 'name'],
             ['section' => 'resourceFileMappings', 'field' => 'type'],
-            ['section' => 'resourceFileMappings', 'field' => 'info'],
         ];
 
         $this

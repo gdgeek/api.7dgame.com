@@ -172,6 +172,8 @@ class ScenePackageController extends Controller
         try {
             $service = new ScenePackageService();
             return $service->importScene($data);
+        } catch (UnprocessableEntityHttpException $e) {
+            throw $e;
         } catch (\Exception $e) {
             throw new ServerErrorHttpException('Import failed: ' . $e->getMessage());
         }
@@ -203,6 +205,8 @@ class ScenePackageController extends Controller
         try {
             $service = new ScenePackageService();
             return $service->importScene($data);
+        } catch (UnprocessableEntityHttpException $e) {
+            throw $e;
         } catch (\Exception $e) {
             throw new ServerErrorHttpException('Import failed: ' . $e->getMessage());
         }
@@ -355,7 +359,7 @@ class ScenePackageController extends Controller
         }
 
         if (isset($data['resourceFileMappings']) && is_array($data['resourceFileMappings'])) {
-            $mappingRequiredFields = ['originalUuid', 'fileId', 'name', 'type', 'info'];
+            $mappingRequiredFields = ['originalUuid', 'fileId', 'name', 'type'];
             foreach ($data['resourceFileMappings'] as $index => $mapping) {
                 foreach ($mappingRequiredFields as $field) {
                     if (!isset($mapping[$field]) || $mapping[$field] === '') {

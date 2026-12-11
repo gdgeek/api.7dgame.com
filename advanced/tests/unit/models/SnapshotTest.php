@@ -10,6 +10,7 @@ use Yii;
 use yii\db\Connection;
 use yii\db\Schema;
 use yii\web\BadRequestHttpException;
+use yii\web\UnprocessableEntityHttpException;
 
 final class SnapshotTest extends TestCase
 {
@@ -227,6 +228,45 @@ final class SnapshotTest extends TestCase
         $this->expectException(BadRequestHttpException::class);
 
         Snapshot::CreateById(507);
+    }
+
+    public function testBothSnapshotBuildersRejectAReferencedPictureWithoutDimensions(): void
+    {
+        $this->insertSnapshotContractVerse(511);
+        $db = Yii::$app->db;
+        $db->createCommand('CREATE TABLE meta_code (meta_id INTEGER, lua TEXT, js TEXT, code_id INTEGER)')->execute();
+        $db->createCommand()->update('resource', [
+            'type' => 'picture',
+            'name' => 'Campus guide',
+            'file_id' => 202,
+            'info' => null,
+        ], ['id' => 901])->execute();
+        $db->createCommand()->update('meta', [
+            'data' => '{"type":"MetaRoot","children":{"entities":[{"type":"Picture","parameters":{"active":false,"resource":901}}]}}',
+        ], ['id' => 801])->execute();
+        $db->createCommand()->insert('snapshot', ['verse_id' => 511, 'uuid' => 'last-good'])->execute();
+
+        $builds = [
+            'modern' => static fn () => PublicationPayload::capture(Verse::findOne(511)),
+            'legacy' => static fn () => Snapshot::CreateById(511),
+        ];
+        $rejected = [];
+        foreach ($builds as $name => $build) {
+            try {
+                $build();
+            } catch (UnprocessableEntityHttpException $exception) {
+                $this->assertStringContainsString('901', $exception->getMessage());
+                $rejected[] = $name;
+            }
+        }
+        $this->assertSame('last-good', Snapshot::findOne(['verse_id' => 511])->uuid);
+        $this->assertSame(array_keys($builds), $rejected);
+
+        $db->createCommand()->update('resource', [
+            'info' => '{"size":{"x":640,"y":480}}',
+        ], ['id' => 901])->execute();
+        $this->assertSame(901, $builds['modern']()['runtime']['resources'][0]['id']);
+        $this->assertSame(901, (int) $builds['legacy']()->resources[0]['id']);
     }
 
     public function testCreateByIdKeepsCollectionFieldsAsArraysAfterSave(): void

@@ -8,6 +8,7 @@ use yii\web\BadRequestHttpException;
 use yii\web\ConflictHttpException;
 use yii\web\NotFoundHttpException;
 use yii\web\UnauthorizedHttpException;
+use yii\web\UnprocessableEntityHttpException;
 /** Reserve the caller's key and commit the new object and receipt in one transaction. */
 final class ReliableCreate
 {
@@ -101,6 +102,9 @@ final class ReliableCreate
                     $model->prefab = 0;
                 }
                 if (!$model->save()) {
+                    if ($model->hasErrors('data')) {
+                        throw new UnprocessableEntityHttpException($model->getFirstError('data'));
+                    }
                     throw new BadRequestHttpException('Invalid creation data; nothing was saved');
                 }
                 if (!$model->refresh()) {

@@ -15,6 +15,7 @@ Snapshot、保留期内正文不可变的 `scene_publication_revision` 和 P1 �
 - `GET /v1/verses/{id}/publications?limit=20&before=0`：limit 1–50，before 为返回的 nextBefore；列表仅元数据，包含数量、正文总字节、容量警告。首次无记录为 history_unavailable。
 - `GET /v1/verses/{id}/publications/{publicationVersionId}`：元数据及 canonicalBody，服务端核验字节长度、SHA256、场景/语言/schema 和必要正文结构。不存在为 404，损坏为 publication_corrupt，禁止回退当前 Snapshot。
 - 发布响应及 P1 回执新增四个可选字段：publicationVersionId、contentHash、schemaVersion、language。成功提交与随后读回核验分开；前端读回失败仅可重试 GET；若返回 410 则该正文已过期，应重新列出保留版本，不再重试该版本。
+- 发布和旧版快照入口校验快照实际引用的素材，包括初始隐藏的节点。素材缺少必需的初始化信息时返回 `422`，错误消息包含素材和实体 ID。已有发布快照继续由当前指针提供。
 - 新路由沿用 JWT、RBAC 和当前场景 editable 对象权限。授权撤销后不可读取；归档不像操作回执那样仅限原发布人。路由源在 `files/api/config/main.php`，部署必须核对实际挂载后的路由。
 
 canonicalBody 为 schemaVersion 1 的 UTF-8 JSON 原文，哈希为 `sha256:` 加原文字节摘要。对象键排序，数组保持顺序，Unicode/斜杠不转义，保留小数零。客户端直接对收到的原文计算哈希，不重新 JSON 序列化。PHP 与 JS 共用 `publication-v1.json` 字节样例。
