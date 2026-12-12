@@ -68,7 +68,10 @@ final class ExperienceSpaceMaps
         foreach ($maps as $map) {
             $id = $map['slamSpaceId'];
             $row = $assets[$id] ?? null;
-            $data = Space::compactData($row['data'] ?? null);
+            // Query bypasses ActiveRecord's MySQL JSON decoding. The original Space writer
+            // can store a JSON string containing the plugin metadata instead of an object.
+            $raw = $row['data'] ?? null;
+            $data = Space::compactData(is_string($raw) ? json_decode($raw, true) : $raw);
             if (!$row || ($data['provider'] ?? null) !== 'immersal') {
                 throw new UnprocessableEntityHttpException('区域「' . $map['regionId'] . '」需要有权读取的 Immersal 模型和定位包。');
             }

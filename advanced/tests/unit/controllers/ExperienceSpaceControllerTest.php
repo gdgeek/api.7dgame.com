@@ -367,6 +367,9 @@ final class ExperienceSpaceControllerTest extends TestCase
         $this->controller->actionPublish($id);
         $request->headers->set('X-Space-Token', $this->controller->actionCredential($id)['token']);
         self::assertSame([$map], $this->controller->actionRuntime($id)['slamMaps']);
+        // Existing Space::beforeValidate() encodes an object before Yii wraps the MySQL JSON value.
+        $db->createCommand()->update('space', ['data' => json_encode($asset)], ['id' => 1])->execute();
+        self::assertSame([$map], $this->controller->actionRuntime($id)['slamMaps']);
         $db->createCommand()->update('file', ['md5' => 'replaced'], ['id' => 12])->execute();
         $this->rejects(UnprocessableEntityHttpException::class, fn () => $this->controller->actionRuntime($id));
         $this->rejects(UnprocessableEntityHttpException::class, fn () => $this->controller->actionPublish($id));
