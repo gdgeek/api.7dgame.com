@@ -184,6 +184,16 @@ return [
             'rules' => [
                 // 健康检查路由（无需认证）
                 'GET health' => 'health/index',
+                'GET v1/experience-spaces' => 'v1/experience-space/index',
+                'POST v1/experience-spaces' => 'v1/experience-space/create',
+                'GET v1/experience-spaces/published-scenes' => 'v1/experience-space/published-scenes',
+                'GET v1/experience-spaces/<id:\d+>' => 'v1/experience-space/view',
+                'PUT v1/experience-spaces/<id:\d+>' => 'v1/experience-space/update',
+                'GET v1/experience-spaces/<id:\d+>/manifest' => 'v1/experience-space/manifest',
+                'OPTIONS v1/experience-spaces' => 'v1/experience-space/options',
+                'OPTIONS v1/experience-spaces/published-scenes' => 'v1/experience-space/options',
+                'OPTIONS v1/experience-spaces/<id:\d+>' => 'v1/experience-space/options',
+                'OPTIONS v1/experience-spaces/<id:\d+>/manifest' => 'v1/experience-space/options',
                 'GET v1/subtitles' => 'v1/subtitle/index',
                 'POST v1/subtitles' => 'v1/subtitle/create',
                 'POST v1/subtitles/prepare' => 'v1/subtitle/prepare',
