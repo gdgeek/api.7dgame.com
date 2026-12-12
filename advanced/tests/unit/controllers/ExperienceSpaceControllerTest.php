@@ -8,9 +8,12 @@ use Yii;
 use yii\base\Component;
 use yii\base\Module;
 use yii\db\Connection;
+use yii\web\ConflictHttpException;
+use yii\web\GoneHttpException;
 use yii\web\NotFoundHttpException;
 use yii\web\Request;
 use yii\web\Response;
+use yii\web\UnauthorizedHttpException;
 use yii\web\UnprocessableEntityHttpException;
 
 final class ExperienceSpaceControllerTest extends TestCase
@@ -54,9 +57,11 @@ final class ExperienceSpaceControllerTest extends TestCase
         ])->execute();
         $db->createCommand()->insert('{{%auth_item}}', ['name' => '基础操作', 'type' => 2])->execute();
         require_once dirname(__DIR__, 3) . '/console/migrations/m261212_031100_create_experience_space.php';
+        require_once dirname(__DIR__, 3) . '/console/migrations/m261213_013000_publish_experience_space.php';
         ob_start();
         try {
             (new \m261212_031100_create_experience_space())->safeUp();
+            (new \m261213_013000_publish_experience_space())->safeUp();
         } finally {
             ob_end_clean();
         }
@@ -99,14 +104,14 @@ final class ExperienceSpaceControllerTest extends TestCase
         parent::tearDown();
     }
 
-    public function testOnlyPreflightSkipsJwtAndAllBusinessRoutesHavePermissions(): void
+    public function testOnlyPreflightAndDeviceReadSkipJwtAndAllAuthorRoutesHavePermissions(): void
     {
         $behaviors = $this->controller->behaviors();
         self::assertSame(\yii\filters\auth\CompositeAuth::class, $behaviors['authenticator']['class']);
         self::assertSame(\bizley\jwt\JwtHttpBearerAuth::class, $behaviors['authenticator']['authMethods'][0]['class']);
-        self::assertSame(['options'], $behaviors['authenticator']['except']);
+        self::assertSame(['options', 'runtime'], $behaviors['authenticator']['except']);
         self::assertSame(\mdm\admin\components\AccessControl::class, $behaviors['access']['class']);
-        self::assertSame(['options'], $behaviors['access']['allowActions']);
+        self::assertSame(['options', 'runtime'], $behaviors['access']['allowActions']);
         $grants = (new \yii\db\Query())->select('child')->from('{{%auth_item_child}}')
             ->where(['parent' => '基础操作'])->column();
         self::assertEqualsCanonicalizing([
@@ -116,6 +121,13 @@ final class ExperienceSpaceControllerTest extends TestCase
             '@restful/v1/experience-space/update',
             '@restful/v1/experience-space/published-scenes',
             '@restful/v1/experience-space/manifest',
+            '@restful/v1/experience-space/publish',
+            '@restful/v1/experience-space/versions',
+            '@restful/v1/experience-space/rollback',
+            '@restful/v1/experience-space/unpublish',
+            '@restful/v1/experience-space/credential',
+            '@restful/v1/experience-space/revoke-credential',
+            '@restful/v1/experience-space/delete',
         ], $grants);
         $this->controller->actionOptions();
         self::assertSame(204, Yii::$app->response->statusCode);
@@ -227,6 +239,147 @@ final class ExperienceSpaceControllerTest extends TestCase
             } catch (UnprocessableEntityHttpException) {
                 self::assertSame(0, $this->controller->actionIndex()['total']);
             }
+        }
+    }
+
+    public function testPublishedConfigurationSurvivesDraftEditsAndRollbackIsVersioned(): void
+    {
+        $body = ['name' => '南门', 'points' => [
+            $this->point('a', 1, ['type' => 'image', 'imageName' => 'GoldenTrumpet']),
+        ]];
+        $request = Yii::$app->request;
+        $request->setBodyParams($body);
+        $draft = $this->controller->actionCreate();
+        $id = $draft['id'];
+        self::assertNull($draft['publishedVersion']);
+        self::assertFalse($draft['hasCredential']);
+        $token = $this->controller->actionCredential($id)['token'];
+        $request->headers->set('X-Space-Token', $token);
+        $this->rejects(GoneHttpException::class, fn () => $this->controller->actionRuntime($id));
+        $request->setBodyParams(['revision' => 1]);
+        $first = $this->controller->actionPublish($id);
+        self::assertSame(1, $first['publishedVersion']);
+        self::assertTrue($first['hasCredential']);
+        self::assertStringNotContainsString($token, json_encode($first));
+        self::assertNotSame($token, Yii::$app->db->createCommand('SELECT device_token_hash FROM experience_space')->queryScalar());
+        $this->rejects(ConflictHttpException::class, fn () => $this->controller->actionDelete($id));
+
+        $body['name'] = '北门';
+        $body['points'][0]['verseId'] = 2;
+        $request->setBodyParams($body + ['revision' => 1]);
+        self::assertSame(2, $this->controller->actionUpdate($id)['revision']);
+        $this->rejects(ConflictHttpException::class, fn () => $this->controller->actionUpdate($id));
+        $this->rejects(ConflictHttpException::class, fn () => $this->controller->actionPublish($id));
+        $current = $this->controller->actionRuntime($id);
+        self::assertSame('南门', $current['name']);
+        self::assertSame(101, $current['points'][0]['programmeId']);
+        self::assertSame([], $current['slamMaps']);
+        self::assertSame('private, no-store', Yii::$app->response->headers->get('Cache-Control'));
+
+        $request->setBodyParams(['revision' => 2]);
+        $this->controller->actionPublish($id);
+        self::assertSame(102, $this->controller->actionRuntime($id)['points'][0]['programmeId']);
+        $request->setBodyParams(['version' => 1]);
+        $restored = $this->controller->actionRollback($id);
+        self::assertSame('北门', $restored['name']);
+        self::assertSame(1, $restored['publishedRevision']);
+        self::assertSame(3, $restored['publishedVersion']);
+        $current['version'] = 3;
+        self::assertSame($current, $this->controller->actionRuntime($id));
+        self::assertSame([3, 2, 1], array_column($this->controller->actionVersions($id)['items'], 'version'));
+        self::assertSame(3, $this->controller->actionIndex()['items'][0]['publishedVersion']);
+
+        $this->controller->actionUnpublish($id);
+        $this->rejects(GoneHttpException::class, fn () => $this->controller->actionRuntime($id));
+        $this->controller->actionDelete($id);
+        self::assertSame(204, Yii::$app->response->statusCode);
+        self::assertSame(0, (int) Yii::$app->db->createCommand('SELECT COUNT(*) FROM experience_space_version')->queryScalar());
+    }
+
+    public function testCredentialIsReadOnlyScopedAndRevocableAndScenePermissionsAreRechecked(): void
+    {
+        $request = Yii::$app->request;
+        $request->setBodyParams(['name' => '展项', 'points' => [
+            $this->point('a', 2, ['type' => 'voice', 'phrase' => '开始', 'pinyin' => 'kai shi']),
+        ]]);
+        $id = $this->controller->actionCreate()['id'];
+        $other = $this->controller->actionCreate()['id'];
+        $request->setBodyParams(['revision' => 1]);
+        $this->controller->actionPublish($id);
+        $this->controller->actionPublish($other);
+        $this->rejects(UnauthorizedHttpException::class, fn () => $this->controller->actionRuntime($id));
+        $request->headers->set('X-Space-Token', $this->controller->actionCredential($id)['token']);
+        $this->rejects(UnauthorizedHttpException::class, fn () => $this->controller->actionRuntime($other));
+        $new = $this->controller->actionCredential($id)['token'];
+        $this->rejects(UnauthorizedHttpException::class, fn () => $this->controller->actionRuntime($id));
+        $request->headers->set('X-Space-Token', $new);
+        Yii::$app->user->id = 99;
+        self::assertSame(1, $this->controller->actionRuntime($id)['version']);
+        foreach (['actionPublish', 'actionVersions', 'actionRollback', 'actionCredential',
+            'actionRevokeCredential', 'actionDelete', 'actionUnpublish'] as $method) {
+            $this->rejects(NotFoundHttpException::class, fn () => $this->controller->$method($id));
+        }
+        Yii::$app->db->createCommand()->delete('{{%verse_property}}')->execute();
+        $this->rejects(UnprocessableEntityHttpException::class, fn () => $this->controller->actionRuntime($id));
+        Yii::$app->user->id = 42;
+        $this->controller->actionRevokeCredential($id);
+        $this->rejects(UnauthorizedHttpException::class, fn () => $this->controller->actionRuntime($id));
+    }
+
+    public function testSlamCalibrationOwnershipBindingsAndAssetChanges(): void
+    {
+        $db = Yii::$app->db;
+        $db->createCommand()->createTable('space', [
+            'id' => 'pk', 'user_id' => 'integer', 'mesh_id' => 'integer', 'file_id' => 'integer', 'data' => 'text',
+        ])->execute();
+        $db->createCommand()->createTable('verse_space', ['verse_id' => 'integer', 'space_id' => 'integer'])->execute();
+        $db->createCommand()->createTable('file', ['id' => 'pk', 'md5' => 'string'])->execute();
+        $db->createCommand()->batchInsert('file', ['id', 'md5'], [[11, 'mesh'], [12, 'map']])->execute();
+        $asset = json_encode(['provider' => 'immersal', 'source' => 'ar-slam-localization']);
+        $db->createCommand()->batchInsert('space', ['id', 'user_id', 'mesh_id', 'file_id', 'data'], [
+            [1, 42, 11, 12, $asset], [2, 42, 11, 12, $asset], [3, 99, 11, 12, $asset],
+        ])->execute();
+        $body = ['name' => '展馆', 'points' => [
+            $this->point('a', 1, ['type' => 'slam', 'regionId' => '154014', 'pointId' => 'A']),
+        ]];
+        $request = Yii::$app->request;
+        $request->setBodyParams($body);
+        $id = $this->controller->actionCreate()['id'];
+        $request->setBodyParams(['revision' => 1]);
+        $this->rejects(UnprocessableEntityHttpException::class, fn () => $this->controller->actionPublish($id));
+        $map = [
+            'slamSpaceId' => 1, 'regionId' => '154014', 'mapSha256' => str_repeat('a', 64),
+            'anchors' => [['pointId' => 'A', 'position' => [1, 2, 3], 'rotation' => [0, 0, 0, 1]]],
+        ];
+        $unused = array_replace($map, ['regionId' => '154015', 'slamSpaceId' => 2]);
+        $invalid = $map;
+        $invalid['anchors'][0]['rotation'] = [0, 0, 0, 0];
+        foreach ([[$invalid], [$map, $map], [array_replace($map, ['slamSpaceId' => 3])]] as $maps) {
+            $request->setBodyParams($body + ['revision' => 1, 'slamMaps' => $maps]);
+            $this->rejects(UnprocessableEntityHttpException::class, fn () => $this->controller->actionUpdate($id));
+        }
+        $db->createCommand()->insert('verse_space', ['verse_id' => 1, 'space_id' => 2])->execute();
+        $request->setBodyParams($body + ['revision' => 1, 'slamMaps' => [$map, $unused]]);
+        $this->rejects(UnprocessableEntityHttpException::class, fn () => $this->controller->actionUpdate($id));
+        $db->createCommand()->update('verse_space', ['space_id' => 1])->execute();
+        self::assertSame([$map, $unused], $this->controller->actionUpdate($id)['slamMaps']);
+        $request->setBodyParams(['revision' => 2]);
+        $this->controller->actionPublish($id);
+        $request->headers->set('X-Space-Token', $this->controller->actionCredential($id)['token']);
+        self::assertSame([$map], $this->controller->actionRuntime($id)['slamMaps']);
+        $db->createCommand()->update('file', ['md5' => 'replaced'], ['id' => 12])->execute();
+        $this->rejects(UnprocessableEntityHttpException::class, fn () => $this->controller->actionRuntime($id));
+        $this->rejects(UnprocessableEntityHttpException::class, fn () => $this->controller->actionPublish($id));
+        self::assertSame(1, $this->controller->actionVersions($id)['total']);
+    }
+
+    private function rejects(string $exception, callable $operation): void
+    {
+        try {
+            $operation();
+            self::fail("Expected $exception");
+        } catch (\yii\web\HttpException $error) {
+            self::assertInstanceOf($exception, $error);
         }
     }
 

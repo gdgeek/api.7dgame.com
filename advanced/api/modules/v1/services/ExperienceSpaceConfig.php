@@ -38,7 +38,65 @@ final class ExperienceSpaceConfig
             $normalized[] = $point;
         }
 
-        return ['name' => $name, 'points' => $normalized];
+        return [
+            'name' => $name,
+            'points' => $normalized,
+            'slamMaps' => self::slamMaps($input['slamMaps'] ?? []),
+        ];
+    }
+
+    private static function slamMaps(mixed $maps): array
+    {
+        if (!is_array($maps) || !array_is_list($maps) || count($maps) > self::MAX_POINTS) {
+            throw new UnprocessableEntityHttpException('空间最多关联 100 个 SLAM 区域。');
+        }
+        $regions = [];
+        $assets = [];
+        foreach ($maps as $map) {
+            $regionId = self::text($map['regionId'] ?? null, 'SLAM 区域 ID');
+            $spaceId = $map['slamSpaceId'] ?? null;
+            $digest = $map['mapSha256'] ?? null;
+            if (!is_int($spaceId) || $spaceId <= 0 || $spaceId > 2147483647 ||
+                !is_string($digest) || !preg_match('/\A[a-f0-9]{64}\z/', $digest)) {
+                throw new UnprocessableEntityHttpException("区域「{$regionId}」需要扫描资产 ID 和标定地图的 SHA-256。");
+            }
+            if (isset($regions[$regionId]) || isset($assets[$spaceId])) {
+                throw new UnprocessableEntityHttpException('区域 ID 或扫描资产重复。');
+            }
+            $regions[$regionId] = [
+                'slamSpaceId' => $spaceId,
+                'regionId' => $regionId,
+                'mapSha256' => $digest,
+                'anchors' => self::anchors($map['anchors'] ?? null, $regionId),
+            ];
+            $assets[$spaceId] = true;
+        }
+        return array_values($regions);
+    }
+
+    private static function anchors(mixed $anchors, string $regionId): array
+    {
+        if (!is_array($anchors) || !array_is_list($anchors) || !$anchors || count($anchors) > 94) {
+            throw new UnprocessableEntityHttpException("区域「{$regionId}」需要 1 至 94 个标定点。");
+        }
+        $result = [];
+        foreach ($anchors as $anchor) {
+            $pointId = $anchor['pointId'] ?? null;
+            if (!is_string($pointId) || !preg_match('/\A[!-~]\z/', $pointId) || isset($result[$pointId])) {
+                throw new UnprocessableEntityHttpException("区域「{$regionId}」的标定点 ID 必须为唯一的可见 ASCII 单字符。");
+            }
+            $rotation = self::vector($anchor['rotation'] ?? null, '标定旋转', 4);
+            $length = sqrt(array_sum(array_map(static fn ($axis) => $axis * $axis, $rotation)));
+            if (abs($length - 1) > 0.001) {
+                throw new UnprocessableEntityHttpException("标定点「{$regionId}/{$pointId}」需要单位四元数。");
+            }
+            $result[$pointId] = [
+                'pointId' => $pointId,
+                'position' => self::vector($anchor['position'] ?? null, '标定位置'),
+                'rotation' => $rotation,
+            ];
+        }
+        return array_values($result);
     }
 
     private static function point(mixed $point, string $label): array
@@ -132,14 +190,14 @@ final class ExperienceSpaceConfig
         return ['type' => 'leave-area', 'center' => $center, 'size' => $size, 'delaySeconds' => $delay];
     }
 
-    private static function vector(mixed $value, string $field): array
+    private static function vector(mixed $value, string $field, int $length = 3): array
     {
-        if (!is_array($value) || !array_is_list($value) || count($value) !== 3) {
-            throw new UnprocessableEntityHttpException("$field 必须有三个数值。");
+        if (!is_array($value) || !array_is_list($value) || count($value) !== $length) {
+            throw new UnprocessableEntityHttpException("$field 必须有 $length 个数值。");
         }
         foreach ($value as $axis) {
             if (!self::isUnityNumber($axis)) {
-                throw new UnprocessableEntityHttpException("$field 必须有三个有效数值。");
+                throw new UnprocessableEntityHttpException("$field 必须有 $length 个有效数值。");
             }
         }
         return $value;

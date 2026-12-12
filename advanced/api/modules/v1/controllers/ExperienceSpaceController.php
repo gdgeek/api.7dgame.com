@@ -26,11 +26,12 @@ final class ExperienceSpaceController extends Controller
         $behaviors['authenticator'] = [
             'class' => CompositeAuth::class,
             'authMethods' => [['class' => JwtHttpBearerAuth::class, 'throwException' => false]],
-            'except' => ['options'],
+            // The player presents a read-only credential specific to a single published space.
+            'except' => ['options', 'runtime'],
         ];
         $behaviors['access'] = [
             'class' => AccessControl::class,
-            'allowActions' => ['options'],
+            'allowActions' => ['options', 'runtime'],
         ];
         return $behaviors;
     }
@@ -44,6 +45,14 @@ final class ExperienceSpaceController extends Controller
             'update' => ['PUT'],
             'published-scenes' => ['GET'],
             'manifest' => ['GET'],
+            'publish' => ['POST'],
+            'versions' => ['GET'],
+            'rollback' => ['POST'],
+            'unpublish' => ['POST'],
+            'credential' => ['POST'],
+            'revoke-credential' => ['DELETE'],
+            'delete' => ['DELETE'],
+            'runtime' => ['GET'],
             'options' => ['OPTIONS'],
         ];
     }
@@ -68,7 +77,8 @@ final class ExperienceSpaceController extends Controller
 
     /** @OA\Post(path="/v1/experience-spaces", tags={"Experience Space"}, security={{"Bearer":{}}},
      * @OA\RequestBody(required=true, @OA\JsonContent(required={"name","points"},
-     *   @OA\Property(property="name", type="string"), @OA\Property(property="points", type="array", @OA\Items(type="object")))),
+     *   @OA\Property(property="name", type="string"), @OA\Property(property="points", type="array", @OA\Items(type="object")),
+     *   @OA\Property(property="slamMaps", type="array", @OA\Items(type="object")))),
      * @OA\Response(response=201, description="Validated and saved space"),
      * @OA\Response(response=422, description="Invalid configuration or scene reference")) */
     public function actionCreate(): array
@@ -80,10 +90,12 @@ final class ExperienceSpaceController extends Controller
 
     /** @OA\Put(path="/v1/experience-spaces/{id}", tags={"Experience Space"}, security={{"Bearer":{}}},
      * @OA\Parameter(name="id", in="path", required=true, @OA\Schema(type="integer")),
-     * @OA\RequestBody(required=true, @OA\JsonContent(required={"name","points"},
-     *   @OA\Property(property="name", type="string"), @OA\Property(property="points", type="array", @OA\Items(type="object")))),
+     * @OA\RequestBody(required=true, @OA\JsonContent(required={"name","points","revision"},
+     *   @OA\Property(property="name", type="string"), @OA\Property(property="points", type="array", @OA\Items(type="object")),
+     *   @OA\Property(property="revision", type="integer"), @OA\Property(property="slamMaps", type="array", @OA\Items(type="object")))),
      * @OA\Response(response=200, description="Validated and saved space"),
      * @OA\Response(response=404, description="Space unavailable"),
+     * @OA\Response(response=409, description="The draft revision has changed"),
      * @OA\Response(response=422, description="Invalid configuration or scene reference")) */
     public function actionUpdate(int $id): array
     {
@@ -119,12 +131,92 @@ final class ExperienceSpaceController extends Controller
         return $manifest;
     }
 
+    /** @OA\Post(path="/v1/experience-spaces/{id}/publish", tags={"Experience Space"}, security={{"Bearer":{}}},
+     * @OA\Parameter(name="id", in="path", required=true, @OA\Schema(type="integer")),
+     * @OA\RequestBody(required=true, @OA\JsonContent(required={"revision"}, @OA\Property(property="revision", type="integer"))),
+     * @OA\Response(response=200, description="Published the validated draft and returned its details"),
+     * @OA\Response(response=409, description="The draft revision has changed"),
+     * @OA\Response(response=422, description="Invalid published scene reference or SLAM calibration")) */
+    public function actionPublish(int $id): array
+    {
+        return $this->withSpaces(fn (ExperienceSpaces $spaces) => $spaces->publish($id, Yii::$app->request->post('revision')));
+    }
+
+    /** @OA\Get(path="/v1/experience-spaces/{id}/versions", tags={"Experience Space"}, security={{"Bearer":{}}},
+     * @OA\Parameter(name="id", in="path", required=true, @OA\Schema(type="integer")),
+     * @OA\Parameter(name="page", in="query", @OA\Schema(type="integer", minimum=1)),
+     * @OA\Parameter(name="per-page", in="query", @OA\Schema(type="integer", minimum=1, maximum=100)),
+     * @OA\Response(response=200, description="Page of previous space releases in reverse chronological order")) */
+    public function actionVersions(int $id, int $page = 1): array
+    {
+        return $this->withSpaces(fn (ExperienceSpaces $spaces) => $spaces->versions($id, $this->page($page), $this->pageSize()));
+    }
+
+    /** @OA\Post(path="/v1/experience-spaces/{id}/rollback", tags={"Experience Space"}, security={{"Bearer":{}}},
+     * @OA\Parameter(name="id", in="path", required=true, @OA\Schema(type="integer")),
+     * @OA\RequestBody(required=true, @OA\JsonContent(required={"version"}, @OA\Property(property="version", type="integer"))),
+     * @OA\Response(response=200, description="Reissued a prior release after checking assets and access")) */
+    public function actionRollback(int $id): array
+    {
+        return $this->withSpaces(fn (ExperienceSpaces $spaces) => $spaces->rollback($id, Yii::$app->request->post('version')));
+    }
+
+    /** @OA\Post(path="/v1/experience-spaces/{id}/unpublish", tags={"Experience Space"}, security={{"Bearer":{}}},
+     * @OA\Parameter(name="id", in="path", required=true, @OA\Schema(type="integer")),
+     * @OA\Response(response=200, description="Removed the current release from the device endpoint")) */
+    public function actionUnpublish(int $id): array
+    {
+        return $this->withSpaces(fn (ExperienceSpaces $spaces) => $spaces->unpublish($id));
+    }
+
+    /** @OA\Post(path="/v1/experience-spaces/{id}/credential", tags={"Experience Space"}, security={{"Bearer":{}}},
+     * @OA\Parameter(name="id", in="path", required=true, @OA\Schema(type="integer")),
+     * @OA\Response(response=200, description="Rotated the read-only device credential. The token is returned only once.")) */
+    public function actionCredential(int $id): array
+    {
+        return $this->withSpaces(fn (ExperienceSpaces $spaces) => ['token' => $spaces->rotateCredential($id)]);
+    }
+
+    /** @OA\Delete(path="/v1/experience-spaces/{id}/credential", tags={"Experience Space"}, security={{"Bearer":{}}},
+     * @OA\Parameter(name="id", in="path", required=true, @OA\Schema(type="integer")),
+     * @OA\Response(response=204, description="Revoked the device credential")) */
+    public function actionRevokeCredential(int $id): void
+    {
+        $this->withSpaces(fn (ExperienceSpaces $spaces) => $spaces->revokeCredential($id));
+        Yii::$app->response->statusCode = 204;
+    }
+
+    /** @OA\Delete(path="/v1/experience-spaces/{id}", tags={"Experience Space"}, security={{"Bearer":{}}},
+     * @OA\Parameter(name="id", in="path", required=true, @OA\Schema(type="integer")),
+     * @OA\Response(response=204, description="Deleted an unpublished space and its releases"),
+     * @OA\Response(response=409, description="Unpublish the active release first")) */
+    public function actionDelete(int $id): void
+    {
+        $this->withSpaces(fn (ExperienceSpaces $spaces) => $spaces->delete($id));
+        Yii::$app->response->statusCode = 204;
+    }
+
+    /** @OA\Get(path="/v1/experience-spaces/{id}/runtime", tags={"Experience Space"},
+     * @OA\Parameter(name="id", in="path", required=true, @OA\Schema(type="integer")),
+     * @OA\Parameter(name="X-Space-Token", in="header", required=true, @OA\Schema(type="string")),
+     * @OA\Response(response=200, description="Published Unity configuration"),
+     * @OA\Response(response=401, description="Invalid or revoked credential"),
+     * @OA\Response(response=410, description="Space is offline"),
+     * @OA\Response(response=422, description="Scene or calibration no longer available")) */
+    public function actionRuntime(int $id): array
+    {
+        Yii::$app->response->headers->set('Cache-Control', 'private, no-store');
+        Yii::$app->response->format = Response::FORMAT_JSON;
+        $token = (string) Yii::$app->request->headers->get('X-Space-Token');
+        return Yii::$app->db->useMaster(fn () => ExperienceSpaces::runtime($id, $token));
+    }
+
     public function actionOptions(): void
     {
         Yii::$app->response->statusCode = 204;
     }
 
-    private function withSpaces(callable $action): array
+    private function withSpaces(callable $action): mixed
     {
         Yii::$app->response->headers->set('Cache-Control', 'private, no-store');
         // Read newly saved drafts immediately and always check current scene access.
