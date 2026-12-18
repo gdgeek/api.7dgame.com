@@ -15,12 +15,33 @@ Snapshot、保留期内正文不可变的 `scene_publication_revision` 和 P1 �
 - `GET /v1/verses/{id}/publications?limit=20&before=0`：limit 1–50，before 为返回的 nextBefore；列表仅元数据，包含数量、正文总字节、容量警告。首次无记录为 history_unavailable。
 - `GET /v1/verses/{id}/publications/{publicationVersionId}`：元数据及 canonicalBody，服务端核验字节长度、SHA256、场景/语言/schema 和必要正文结构。不存在为 404，损坏为 publication_corrupt，禁止回退当前 Snapshot。
 - 发布响应及 P1 回执新增四个可选字段：publicationVersionId、contentHash、schemaVersion、language。成功提交与随后读回核验分开；前端读回失败仅可重试 GET；若返回 410 则该正文已过期，应重新列出保留版本，不再重试该版本。
-- 发布和旧版快照入口校验快照实际引用的素材，包括初始隐藏的节点。素材缺少必需的初始化信息时返回 `422`，错误消息包含素材和实体 ID。已有发布快照继续由当前指针提供。
+- 发布和旧版快照入口均校验实际引用的素材，包括初始隐藏的节点。仅素材初始化信息缺失或无效时，可按下节协议请求用户确认。
 - 新路由沿用 JWT、RBAC 和当前场景 editable 对象权限。授权撤销后不可读取；归档不像操作回执那样仅限原发布人。路由源在 `files/api/config/main.php`，部署必须核对实际挂载后的路由。
 
 canonicalBody 为 schemaVersion 1 的 UTF-8 JSON 原文，哈希为 `sha256:` 加原文字节摘要。对象键排序，数组保持顺序，Unicode/斜杠不转义，保留小数零。客户端直接对收到的原文计算哈希，不重新 JSON 序列化。PHP 与 JS 共用 `publication-v1.json` 字节样例。
 
 正文固定名称、描述、封面文件引用、场景及实体运行数据/选定语言代码、managers、资源和空间引用。平台文件字段去掉访问 url，保留 id/key/md5 等引用；用户自行写入 data/code/info 的字符串仍按原内容归档，可能包含 URL。没有复制资源二进制、全部语言或 Blockly 编辑源；`resourceBytesArchived=false`，资源是否仍可获取须另行核验。哈希证明正文匹配，不提供防管理员改库的签名证明。
+
+## 发布前确认素材信息
+
+`POST /v1/verses/{id}/take-photo` 首次请求不传 `confirmResourceInfo`。只有响应为 HTTP 422 且 `code` 为 `resource_info_confirmation_required` 时才展示确认。以下为音频没有时长的示例，摘要已缩写。
+
+```json
+{
+  "code": "resource_info_confirmation_required",
+  "message": "素材 #803（实体 #904） 缺少有效的初始化信息，可能影响运行效果。是否继续发布？",
+  "confirmationKey": "sha256:…",
+  "warnings": [
+    {"resourceId": 803, "entityId": 904, "name": "click02.mp3", "type": "audio", "reason": "duration"}
+  ]
+}
+```
+
+- 原因码 `duration` 表示时长无效，`size` 表示像素尺寸无效，`bounds` 表示模型尺寸或中心点无效，`info` 表示整份初始化信息缺失或无法使用。每个实体内的相同素材只列一次。名称视为纯文本。
+- 422 会回滚本次事务，保留旧快照，不产生新归档或写入回执。用户取消时停止。用户明确同意后，将原样返回的完整摘要放入请求体 `{"confirmResourceInfo":"sha256:…"}`，使用相同 `Idempotency-Key`、`If-Match` 和语言重试。摘要由服务端在事务内重新计算，绑定场景、警告列表、涉及的文件和素材信息。问题改变时重新提示。已修好全部问题的场景可正常发布，无需确认。
+- 成功后同键、相同请求回放原回执。更改或移除确认字段会改变请求指纹。若未收到明确响应，应先查询原操作回执。
+- 确认不会填充或伪造数据。实体、素材或文件缺失、权限不足、版本冲突、归档超限等错误仍会阻止发布。新增素材和新增引用的保存规则不变。
+- 两个旧控制器 `snapshot/take-photo` 和 `system/take-photo` 使用同一确认协议，仅写当前快照。严格路由配置不新增这两个入口。
 
 ## 容量与保留
 

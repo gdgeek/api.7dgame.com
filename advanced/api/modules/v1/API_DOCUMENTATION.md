@@ -582,9 +582,9 @@ Authorization: Bearer {accessToken}
 
 ### 25. 创建场景快照
 
-**端点**: `POST /v1/snapshot/take-photo?verse_id={verse_id}`
+主入口为 `POST /v1/verses/{id}/take-photo`。仅场景作者或已有协作编辑权限的用户可创建或覆盖快照。组织 manager / admin 的只读权限不能发布快照。场景不存在返回 404，无编辑权限返回 403。旧 `snapshot/take-photo` 与 `system/take-photo` 控制器沿用相同的权限和素材确认规则，严格路由不新增旧入口。
 
-仅场景作者或已有协作编辑权限的用户可创建/覆盖快照；组织 manager / admin 的只读权限不能发布快照。旧 `system/take-photo` 入口使用相同对象权限。场景 ID 必须为正整数：无效 ID 返回 400，场景不存在返回 404，无编辑权限返回 403。
+若 HTTP 422 响应的 `code` 为 `resource_info_confirmation_required`，请展示 `warnings` 中的素材信息。仅在用户明确确认后，向相同接口重新提交 `{"confirmResourceInfo":"<响应中的 confirmationKey>"}`，保留原来的版本和幂等请求头。缺失素材、文件或实体等其他错误不允许跳过。详见[发布前确认素材信息](../../../../docs/webmcp-p2-publication-history.md#发布前确认素材信息)。
 
 **Headers**:
 

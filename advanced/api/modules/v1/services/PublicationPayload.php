@@ -2,6 +2,7 @@
 
 namespace api\modules\v1\services;
 
+use api\modules\v1\exceptions\ResourceInfoConfirmationRequiredException;
 use api\modules\v1\helper\Meta2Resources;
 use api\modules\v1\models\Resource;
 use api\modules\v1\models\Space;
@@ -14,7 +15,7 @@ use yii\web\UnprocessableEntityHttpException;
 /** Single MVCC capture. Raw queries deliberately avoid AR afterFind writes and caches. */
 final class PublicationPayload
 {
-    public static function capture(Verse $verse): array
+    public static function capture(Verse $verse, ?string $confirmResourceInfo = null): array
     {
         $data = self::decode($verse->data);
         $modules = is_object($data) ? ($data->children->modules ?? null) : null;
@@ -44,8 +45,6 @@ final class PublicationPayload
         foreach ($resourceRows as $row) {
             $resources[] = self::resource($row);
         }
-        self::assertResourceInitialization($metas, $resources);
-        $resources = self::withBoundSubtitles((int) $verse->id, $resources);
         $managers = [];
         foreach (self::query('manager')->where(['verse_id' => $verse->id])->orderBy('id')->all() as $row) {
             $managers[] = ['type' => $row['type'], 'data' => self::json(self::decode($row['data']))];
@@ -54,13 +53,16 @@ final class PublicationPayload
         $space = $link ? self::query('space')->where(['id' => $link['space_id']])->one() : false;
         $runtime = [
             'uuid' => $verse->uuid, 'code' => self::code('verse', (int) $verse->id),
-            'data' => self::json($data), 'metas' => $metas, 'resources' => $resources, 'managers' => $managers,
+            'data' => self::json($data), 'metas' => $metas,
+            'resources' => self::withBoundSubtitles((int) $verse->id, $resources), 'managers' => $managers,
             'space' => $space ? [
                 'type' => Space::compactData($space['data'], $space['image_id'] ? (int) $space['image_id'] : null)['provider'] ?? null,
                 'image' => self::file($space['image_id']), 'mesh' => self::file($space['mesh_id']), 'file' => self::file($space['file_id']),
             ] : null,
         ];
         $image = self::file($verse->image_id);
+        // Check the original metadata only after resolving all required files and subtitles.
+        self::assertResourceInitialization($metas, $resources, (int) $verse->id, $confirmResourceInfo);
         $archivedRuntime = $runtime;
         foreach ($archivedRuntime['resources'] as &$resource) {
             $resource['file'] = self::reference($resource['file']);
@@ -87,11 +89,16 @@ final class PublicationPayload
     }
 
     /** Validate the resources referenced by the exact entity data being published. */
-    public static function assertResourceInitialization(array $metas, array $resources): void
+    public static function assertResourceInitialization(
+        array $metas,
+        array $resources,
+        int $sceneId,
+        ?string $confirmResourceInfo = null
+    ): void
     {
         $byId = array_column($resources, null, 'id');
-        $checked = [];
-        $issues = [];
+        $warnings = [];
+        $sources = [];
         foreach ($metas as $meta) {
             $data = $meta['data'] ?? null;
             // Legacy snapshots encode stored entity JSON strings again.
@@ -99,21 +106,37 @@ final class PublicationPayload
                 $data = json_decode($data, true);
             }
             foreach (Meta2Resources::Handle($data) as $id) {
-                if (isset($checked[$id])) {
+                $resource = $byId[$id] ?? null;
+                if ($resource === null) {
+                    throw new UnprocessableEntityHttpException("素材 #{$id}（实体 #{$meta['id']}）不在场景快照中，请重新选择素材");
+                }
+                if (empty($resource['file']['id']) || (!empty($resource['image_id']) && empty($resource['image']['id']))) {
+                    throw new BadRequestHttpException("素材 #{$id}（实体 #{$meta['id']}）引用的文件不存在");
+                }
+                $type = (string) $resource['type'];
+                $problem = Resource::initializationProblem($type, $resource['info'] ?? null);
+                if ($problem === null) {
                     continue;
                 }
-                $checked[$id] = true;
-                $resource = $byId[$id] ?? null;
-                $issue = $resource === null
-                    ? '素材不在场景快照中，请重新选择素材'
-                    : Resource::initializationIssue($resource['type'], $resource['info'] ?? null);
-                if ($issue !== null) {
-                    $issues[] = "素材 #{$id}（实体 #{$meta['id']}）：{$issue}";
-                }
+                $warnings[] = [
+                    'resourceId' => $id,
+                    'entityId' => (int) $meta['id'],
+                    'name' => (string) ($resource['name'] ?? ''),
+                    'type' => $type,
+                    'reason' => $problem['reason'],
+                ];
+                // A file replacement or an edit to invalid metadata also requires fresh consent.
+                $sources[$id] = [(int) $resource['file']['id'], $resource['file']['md5'] ?? null, $resource['info'] ?? null];
             }
         }
-        if ($issues !== []) {
-            throw new UnprocessableEntityHttpException(implode('；', $issues));
+        if (!$warnings) {
+            return;
+        }
+        usort($warnings, static fn (array $a, array $b): int =>
+            [$a['resourceId'], $a['entityId']] <=> [$b['resourceId'], $b['entityId']]);
+        $key = ContentRevision::hash([$sceneId, $warnings, $sources]);
+        if ($confirmResourceInfo === null || !hash_equals($key, $confirmResourceInfo)) {
+            throw new ResourceInfoConfirmationRequiredException($key, $warnings);
         }
     }
 

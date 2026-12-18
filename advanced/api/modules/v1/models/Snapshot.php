@@ -188,7 +188,7 @@ class Snapshot extends \yii\db\ActiveRecord
     }
 
 
-    static function CreateById($verse_id)
+    static function CreateById($verse_id, ?string $confirmResourceInfo = null)
     {
         $verse = \api\modules\v1\models\VerseSnapshot::find()
             ->with(['space.mesh', 'space.file', 'space.image'])
@@ -233,9 +233,15 @@ class Snapshot extends \yii\db\ActiveRecord
 
 
         $resources = self::jsonReadyValue($verse->getResources());
-        PublicationPayload::assertResourceInitialization($snapshot->metas, $resources);
+        if (array_diff(array_filter($verse->getMetaIds()), array_column($snapshot->metas, 'id'))) {
+            throw new \yii\web\BadRequestHttpException('A scene entity is missing; review dependencies before publishing');
+        }
+        if ($verse->image_id && !$verse->image) {
+            throw new \yii\web\BadRequestHttpException('The scene cover file is missing');
+        }
         $snapshot->resources = PublicationPayload::withBoundSubtitles((int) $verse->id, $resources);
         $snapshot->space = self::buildSpaceSnapshot($verse->space);
+        PublicationPayload::assertResourceInitialization($snapshot->metas, $resources, (int) $verse->id, $confirmResourceInfo);
         return $snapshot;
     }
 
@@ -261,6 +267,11 @@ class Snapshot extends \yii\db\ActiveRecord
             return null;
         }
 
+        foreach (['image', 'mesh', 'file'] as $field) {
+            if ($space->{$field . '_id'} && !$space->$field) {
+                throw new \yii\web\BadRequestHttpException('A referenced space file is missing');
+            }
+        }
         return [
             'type' => self::spaceType($space),
             'image' => self::buildFileSnapshot($space->image),

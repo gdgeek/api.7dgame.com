@@ -2,11 +2,16 @@
 
 namespace tests\unit\webmcp;
 
+use api\modules\v1\components\ApiErrorHandler;
 use api\modules\v1\controllers\MetaController;
+use api\modules\v1\controllers\SnapshotController;
+use api\modules\v1\controllers\SystemController;
+use api\modules\v1\exceptions\ResourceInfoConfirmationRequiredException;
 use api\modules\v1\controllers\VerseController;
 use api\modules\v1\models\Meta;
 use api\modules\v1\models\Verse;
 use api\modules\v1\services\ReliableWrite;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Yii;
 use yii\db\Connection;
@@ -42,7 +47,7 @@ final class ReliableWriteTest extends TestCase
         Yii::$app->user->switchIdentity(new ReceiptIdentity(7));
         foreach ([
             'user' => 'id INTEGER PRIMARY KEY',
-            'file' => 'id INTEGER PRIMARY KEY',
+            'file' => 'id INTEGER PRIMARY KEY, md5 TEXT, type TEXT, url TEXT, filename TEXT, size INTEGER, "key" TEXT',
             'verse' => 'id INTEGER PRIMARY KEY, author_id INTEGER, updater_id INTEGER, name TEXT, uuid TEXT, data TEXT, info TEXT, description TEXT, image_id INTEGER, created_at TEXT, updated_at TEXT',
             'meta' => 'id INTEGER PRIMARY KEY, author_id INTEGER, updater_id INTEGER, title TEXT, uuid TEXT, prefab INTEGER DEFAULT 0, data TEXT, info TEXT, events TEXT, image_id INTEGER, created_at TEXT, updated_at TEXT',
             'verse_code' => 'id INTEGER PRIMARY KEY, verse_id INTEGER UNIQUE, code_id INTEGER, blockly TEXT, js TEXT, lua TEXT',
@@ -50,7 +55,7 @@ final class ReliableWriteTest extends TestCase
             'code' => 'id INTEGER PRIMARY KEY, js TEXT, lua TEXT',
             'verse_meta' => 'verse_id INTEGER, meta_id INTEGER',
             'meta_resource' => 'meta_id INTEGER, resource_id INTEGER',
-            'resource' => 'id INTEGER PRIMARY KEY',
+            'resource' => 'id INTEGER PRIMARY KEY, uuid TEXT, type TEXT, name TEXT, info TEXT, file_id INTEGER, image_id INTEGER, created_at TEXT',
             'property' => 'id INTEGER PRIMARY KEY, key TEXT',
             'verse_property' => 'verse_id INTEGER, property_id INTEGER',
             'group_verse' => 'group_id INTEGER, verse_id INTEGER',
@@ -277,6 +282,139 @@ final class ReliableWriteTest extends TestCase
     {
         $this->db->createCommand()->update('verse', ['data' => '{"children":{"modules":[{"parameters":{"meta_id":2}}]}}'], ['id' => 1])->execute();
         Yii::$app->request->setBodyParams([]);
+    }
+
+    private function sceneWithLegacyAudio(): void
+    {
+        $this->publishable();
+        $this->db->createCommand()->insert('verse_meta', ['verse_id' => 1, 'meta_id' => 2])->execute();
+        $this->db->createCommand()->update('meta', [
+            'data' => '{"type":"MetaRoot","children":{"entities":[{"type":"Sound","parameters":{"active":false,"resource":803}},{"type":"Sound","parameters":{"resource":803}}]}}',
+        ], ['id' => 2])->execute();
+        $this->db->createCommand()->insert('file', ['id' => 10, 'url' => 'https://example.test/click.mp3'])->execute();
+        $this->db->createCommand()->insert('resource', [
+            'id' => 803, 'uuid' => 'audio-803', 'name' => 'click02.mp3', 'type' => 'audio', 'file_id' => 10,
+            'info' => '{"size":{"x":800,"y":800}}',
+        ])->execute();
+        $this->db->createCommand()->insert('meta_resource', ['meta_id' => 2, 'resource_id' => 803])->execute();
+        $this->db->createCommand()->insert('snapshot', ['id' => 6, 'verse_id' => 1, 'data' => 'last-good'])->execute();
+    }
+
+    private function prompt(callable $publish): array
+    {
+        try {
+            $publish();
+            $this->fail('The invalid audio needs confirmation');
+        } catch (ResourceInfoConfirmationRequiredException $e) {
+            $this->assertSame(422, $e->statusCode);
+            $this->assertNull($this->db->getTransaction());
+            $this->assertSame('last-good', (new Query())->from('snapshot')->select('data')->scalar());
+            $this->assertSame(0, (int) (new Query())->from('webmcp_operation')->count());
+            $this->assertSame(0, (int) (new Query())->from('scene_publication_revision')->count());
+            return (new \ReflectionMethod(ApiErrorHandler::class, 'convertExceptionToArray'))->invoke(new ApiErrorHandler(), $e);
+        }
+    }
+
+    public static function publicationControllers(): array
+    {
+        return [[VerseController::class], [SnapshotController::class], [SystemController::class]];
+    }
+
+    #[DataProvider('publicationControllers')]
+    public function testPublicationConfirmationRollsBackThenCommitsOnlyOnce(string $class): void
+    {
+        $this->sceneWithLegacyAudio();
+        $operation = ReliableWrite::uuid();
+        $this->headers($operation, Verse::findOne(1)->serverRevision);
+        $controller = new $class('publication', Yii::$app);
+        $publish = fn () => $controller->actionTakePhoto(1);
+        $prompt = $this->prompt($publish);
+        $this->assertSame(['code', 'message', 'confirmationKey', 'warnings'], array_keys($prompt));
+        $this->assertSame('resource_info_confirmation_required', $prompt['code']);
+        $this->assertMatchesRegularExpression('/^sha256:[a-f0-9]{64}$/D', $prompt['confirmationKey']);
+        $this->assertStringContainsString('803', $prompt['message']);
+        $this->assertSame([[
+            'resourceId' => 803, 'entityId' => 2, 'name' => 'click02.mp3', 'type' => 'audio', 'reason' => 'duration',
+        ]], $prompt['warnings']);
+        Yii::$app->request->setBodyParams(['confirmResourceInfo' => 'wrong-key']);
+        $this->assertSame($prompt, $this->prompt($publish));
+        Yii::$app->request->setBodyParams(['confirmResourceInfo' => $prompt['confirmationKey']]);
+        $first = $publish();
+        $this->assertSame(6, $first['id']);
+        $this->assertSame(6, $first['writeReceipt']['snapshotId']);
+        $this->assertSame('{"size":{"x":800,"y":800}}', $first['resources'][0]['info']);
+        $replay = $publish();
+        $this->assertTrue($replay['replayed']);
+        $this->assertEquals($first['writeReceipt'], $replay['writeReceipt']);
+        $this->assertSame(1, (int) (new Query())->from('snapshot')->count());
+        $this->assertSame(1, (int) (new Query())->from('webmcp_operation')->count());
+        $this->assertSame($class === VerseController::class ? 1 : 0, (int) (new Query())->from('scene_publication_revision')->count());
+        Yii::$app->request->setBodyParams([]);
+        $this->expectException(ConflictHttpException::class);
+        $publish();
+    }
+
+    public function testConfirmationIsBoundToSceneAndCurrentProblemsIncludingReplacedFiles(): void
+    {
+        $this->sceneWithLegacyAudio();
+        $publish = fn () => $this->controller()->actionTakePhoto(1);
+        $first = $this->prompt($publish);
+        Yii::$app->request->setBodyParams(['confirmResourceInfo' => $first['confirmationKey']]);
+        $this->db->createCommand()->insert('verse', [
+            'id' => 3, 'author_id' => 7, 'name' => 'Other', 'uuid' => 'scene-3', 'data' => Verse::findOne(1)->data,
+        ])->execute();
+        $this->db->createCommand()->insert('verse_meta', ['verse_id' => 3, 'meta_id' => 2])->execute();
+        $other = $this->prompt(fn () => $this->controller()->actionTakePhoto(3));
+        $this->assertNotSame($first['confirmationKey'], $other['confirmationKey']);
+        $this->db->createCommand()->insert('file', ['id' => 11])->execute();
+        $this->db->createCommand()->update('resource', ['file_id' => 11], ['id' => 803])->execute();
+        $changed = $this->prompt($publish);
+        $this->assertNotSame($first['confirmationKey'], $changed['confirmationKey']);
+        Yii::$app->request->setBodyParams(['confirmResourceInfo' => $changed['confirmationKey']]);
+        $this->db->createCommand()->update('resource', ['info' => null], ['id' => 803])->execute();
+        $new = $this->prompt($publish);
+        $this->assertSame('info', $new['warnings'][0]['reason']);
+        $this->assertNotSame($changed['confirmationKey'], $new['confirmationKey']);
+        // Once repaired, a normal unconfirmed publication works again.
+        Yii::$app->request->setBodyParams([]);
+        $this->db->createCommand()->update('resource', ['info' => '{"length":0.8}'], ['id' => 803])->execute();
+        $this->assertSame(6, $publish()['snapshotId']);
+    }
+
+    #[DataProvider('publicationControllers')]
+    public function testConfirmationNeverBypassesPermissionsRevisionOrMissingDependencies(string $class): void
+    {
+        $this->sceneWithLegacyAudio();
+        $this->headers(ReliableWrite::uuid(), Verse::findOne(1)->serverRevision);
+        $controller = new $class('publication', Yii::$app);
+        $publish = fn () => $controller->actionTakePhoto(1);
+        $key = $this->prompt($publish)['confirmationKey'];
+        Yii::$app->request->setBodyParams(['confirmResourceInfo' => $key]);
+        Yii::$app->user->switchIdentity(new ReceiptIdentity(8));
+        try {
+            $publish();
+            $this->fail('A reader cannot confirm publication');
+        } catch (ForbiddenHttpException) {}
+        Yii::$app->user->switchIdentity(new ReceiptIdentity(7));
+        $this->db->createCommand()->update('verse', ['name' => 'Changed'], ['id' => 1])->execute();
+        try {
+            $publish();
+            $this->fail('A stale revision cannot confirm publication');
+        } catch (ConflictHttpException) {}
+        $this->headers(ReliableWrite::uuid(), Verse::findOne(1)->serverRevision);
+        foreach (['file' => 400, 'resource' => 422, 'meta' => 400] as $table => $status) {
+            $this->db->createCommand()->delete($table)->execute();
+            try {
+                $publish();
+                $this->fail("Missing $table should prevent publication");
+            } catch (\yii\web\HttpException $e) {
+                $this->assertNotInstanceOf(ResourceInfoConfirmationRequiredException::class, $e);
+                $this->assertSame($status, $e->statusCode);
+            }
+        }
+        $this->assertSame('last-good', (new Query())->from('snapshot')->select('data')->scalar());
+        $this->assertSame(0, (int) (new Query())->from('webmcp_operation')->count());
+        $this->assertSame(0, (int) (new Query())->from('scene_publication_revision')->count());
     }
 
     public function testArchivedAIsUnchangedAfterPublishingBAndLegacyCallCreatesAnotherVersion(): void

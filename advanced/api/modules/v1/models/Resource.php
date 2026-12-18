@@ -142,6 +142,12 @@ class Resource extends \yii\db\ActiveRecord
 
     public static function initializationIssue(string $type, mixed $info): ?string
     {
+        return self::initializationProblem($type, $info)['message'] ?? null;
+    }
+
+    /** @return array{reason: string, message: string}|null */
+    public static function initializationProblem(string $type, mixed $info): ?array
+    {
         $type = strtolower(trim($type));
         if (!in_array($type, self::INITIALIZED_TYPES, true)) {
             return null;
@@ -149,18 +155,18 @@ class Resource extends \yii\db\ActiveRecord
         $info = is_string($info) ? json_decode($info) : $info;
         $metadata = (array) $info;
         if ((!is_array($info) && !is_object($info)) || $metadata === []) {
-            return 'Initialize this resource and provide its info.';
+            return ['reason' => 'info', 'message' => 'Initialize this resource and provide its info.'];
         }
 
         $size = (array) ($metadata['size'] ?? []);
         if (in_array($type, ['picture', 'video'], true)
             && (!self::isPixelSize($size['x'] ?? null) || !self::isPixelSize($size['y'] ?? null))) {
-            return 'Provide the actual pixel width and height in info.size.';
+            return ['reason' => 'size', 'message' => 'Provide the actual pixel width and height in info.size.'];
         }
         if (in_array($type, ['audio', 'video'], true)) {
             $length = $metadata['length'] ?? null;
             if (!self::isFiniteNumber($length) || $length <= 0) {
-                return 'Provide the media duration in seconds in info.length.';
+                return ['reason' => 'duration', 'message' => 'Provide the media duration in seconds in info.length.'];
             }
         }
         if (in_array($type, ['polygen', 'voxel'], true)) {
@@ -168,7 +174,7 @@ class Resource extends \yii\db\ActiveRecord
             foreach (['x', 'y', 'z'] as $axis) {
                 if (!self::isFiniteNumber($size[$axis] ?? null) || $size[$axis] < 0
                     || !self::isFiniteNumber($center[$axis] ?? null)) {
-                    return 'Provide the measured model bounds and center in info.size and info.center.';
+                    return ['reason' => 'bounds', 'message' => 'Provide the measured model bounds and center in info.size and info.center.'];
                 }
             }
             $placeholder = $type === 'polygen' && min($size['x'], $size['y'], $size['z']) == 1
@@ -176,7 +182,7 @@ class Resource extends \yii\db\ActiveRecord
                 && $center['x'] == 0 && $center['y'] == 0 && $center['z'] == 0
                 && in_array($metadata['faces'] ?? null, [0, 0.0], true) && ($metadata['anim'] ?? null) === [];
             if (max($size['x'], $size['y'], $size['z']) <= 0 || $placeholder) {
-                return 'Process the model and provide the measured bounds instead of placeholder info.';
+                return ['reason' => 'bounds', 'message' => 'Process the model and provide the measured bounds instead of placeholder info.'];
             }
         }
         return null;
