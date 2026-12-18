@@ -3,7 +3,6 @@
 namespace api\modules\v1\controllers;
 
 use api\modules\v1\models\Property;
-use api\modules\v1\models\Snapshot;
 use api\modules\v1\models\Verse;
 use api\modules\v1\models\VerseProperty;
 use api\modules\v1\models\VerseSearch;
@@ -30,6 +29,20 @@ use yii\base\Exception;
 use OpenApi\Annotations as OA;
 
 /**
+ * @OA\Schema(schema="PublicationRequest", type="object",
+ *     @OA\Property(property="confirmResourceInfo", type="string", pattern="^sha256:[a-f0-9]{64}$",
+ *         description="仅在用户确认本次素材信息警告后，回传对应的 confirmationKey"))
+ * @OA\Schema(schema="ResourceInfoConfirmation", type="object", required={"code","message","confirmationKey","warnings"},
+ *     @OA\Property(property="code", type="string", enum={"resource_info_confirmation_required"}),
+ *     @OA\Property(property="message", type="string"),
+ *     @OA\Property(property="confirmationKey", type="string", pattern="^sha256:[a-f0-9]{64}$"),
+ *     @OA\Property(property="warnings", type="array", minItems=1, @OA\Items(type="object",
+ *         required={"resourceId","entityId","name","type","reason"},
+ *         @OA\Property(property="resourceId", type="integer"),
+ *         @OA\Property(property="entityId", type="integer"),
+ *         @OA\Property(property="name", type="string"),
+ *         @OA\Property(property="type", type="string"),
+ *         @OA\Property(property="reason", type="string", enum={"duration","size","bounds","info"}))))
  * @OA\Tag(
  *     name="Verse",
  *     description="Verse 管理接口"
@@ -885,7 +898,7 @@ class VerseController extends ActiveController
      * @throws Exception
      * 
      * @OA\Post(
-     *     path="/v1/verse/{id}/take-photo",
+     *     path="/v1/verses/{id}/take-photo",
      *     summary="创建快照",
      *     description="为 Verse 创建快照（保存当前状态）",
      *     tags={"Verse"},
@@ -920,22 +933,17 @@ class VerseController extends ActiveController
      *     ),
      *     @OA\Response(response=400, description="请求错误"),
      *     @OA\Response(response=401, description="未授权"),
+     *     @OA\Response(response=403, description="没有场景编辑权限"),
      *     @OA\Response(response=404, description="Verse 不存在"),
-     *     @OA\Response(response=422, description="场景引用的素材缺少必需的初始化信息")
+     *     @OA\Response(response=409, description="场景版本或幂等键冲突"),
+     *     @OA\RequestBody(required=false, @OA\JsonContent(ref="#/components/schemas/PublicationRequest")),
+     *     @OA\Response(response=422, description="素材信息需确认。素材缺失等普通错误不能确认跳过",
+     *         @OA\JsonContent(oneOf={@OA\Schema(ref="#/components/schemas/ResourceInfoConfirmation"), @OA\Schema(type="object", required={"status","message"})}))
      * )
      */
     public function actionTakePhoto($id)
     {
-        $body = Yii::$app->request->bodyParams;
-        // Script language is part of publication intent and therefore the idempotency key.
-        $language = Yii::$app->request->get('cl', 'lua');
-        if (!in_array($language, ['lua', 'js'], true)) {
-            throw new BadRequestHttpException('Unsupported publication language');
-        }
-        $body['_publicationLanguage'] = $language;
-        return ReliableWrite::run('verse', (int) $id, 'publish', $body,
-            fn (Verse $model) => $this->checkAccess('update', $model),
-            fn (Verse $model) => ScenePublication::publish($model));
+        return ScenePublication::takePhoto((int) $id, fn (Verse $model) => $this->checkAccess('update', $model));
     }
 
     /**

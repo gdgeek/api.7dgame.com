@@ -7,15 +7,12 @@ use yii\rest\Controller;
 use yii\filters\AccessControl;
 use bizley\jwt\JwtHttpBearerAuth;
 use yii\filters\auth\CompositeAuth;
-use api\modules\v1\models\Snapshot;
+use api\modules\v1\services\ScenePublication;
 use api\modules\v1\models\Verse;
 use api\modules\v1\models\Meta;
 use api\modules\v1\models\Version;
 use OpenApi\Annotations as OA;
 use yii\base\Exception;
-use yii\web\ForbiddenHttpException;
-use yii\web\NotFoundHttpException;
-use yii\web\BadRequestHttpException;
 
 
 /**
@@ -552,29 +549,14 @@ class SystemController extends Controller
      * @OA\Response(response=200, description="已保存的场景快照"), @OA\Response(response=400, description="场景 ID 无效或内容为空"),
      * @OA\Response(response=401, description="未认证"), @OA\Response(response=403, description="没有场景编辑权限"),
      * @OA\Response(response=404, description="场景不存在"),
-     * @OA\Response(response=422, description="场景引用的素材缺少必需的初始化信息"))
+     * @OA\Response(response=409, description="场景版本或幂等键冲突"),
+     * @OA\RequestBody(required=false, @OA\JsonContent(ref="#/components/schemas/PublicationRequest")),
+     * @OA\Response(response=422, description="素材信息需确认。素材缺失等普通错误不能确认跳过",
+     *     @OA\JsonContent(oneOf={@OA\Schema(ref="#/components/schemas/ResourceInfoConfirmation"), @OA\Schema(type="object", required={"status","message"})})))
      */
     public function actionTakePhoto($verse_id)
     {
-        if ((!is_int($verse_id) && (!is_string($verse_id) || !preg_match('/^[1-9][0-9]*$/D', $verse_id)))
-            || filter_var($verse_id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) {
-            throw new BadRequestHttpException('verse_id must be a positive integer');
-        }
-        $verse_id = (int) $verse_id;
-        $verse = Verse::findOne($verse_id);
-        if ($verse === null) {
-            throw new NotFoundHttpException('Verse not found');
-        }
-        if (!$verse->editable) {
-            throw new ForbiddenHttpException('You are not allowed to publish this scene');
-        }
-        $snapshot = Snapshot::CreateById($verse_id);
-        if ($snapshot->validate()) {
-            $snapshot->save();
-        } else {
-            throw new Exception(json_encode($snapshot->errors), 400);
-        }
-        return $snapshot->toArray([], Snapshot::TAKE_PHOTO_EXTRA_FIELDS);
+        return ScenePublication::takeLegacyPhoto($verse_id);
     }
 
     /**
