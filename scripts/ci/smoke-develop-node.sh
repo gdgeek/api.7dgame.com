@@ -23,9 +23,10 @@ function probe(path, headers = {}, port = 80) {
     get({ hostname: '127.0.0.1', port, path, headers: { host:'api.xrteeth.com', ...headers },
       signal: AbortSignal.timeout(5000) }, async res => {
       try {
-        let body = ''
-        for await (const chunk of res) body += chunk
-        resolve({ status:res.statusCode, headers:res.headers, body })
+        const chunks = []
+        for await (const chunk of res) chunks.push(chunk)
+        const bytes = Buffer.concat(chunks)
+        resolve({ status:res.statusCode, headers:res.headers, bytes, body:bytes.toString('utf8') })
       } catch (e) { reject(e) }
     }).on('error', reject)
   })
@@ -43,7 +44,12 @@ assert.equal(response?.status, 200)
 assert.equal(response.headers['access-control-allow-origin'], origin)
 assert.equal(response.body, (await probe(route, {origin}, 17881)).body)
 assert.equal((await probe(route, {origin:'https://untrusted.example'})).headers['access-control-allow-origin'], undefined)
-assert.equal((await probe('/robots.txt')).status, 200)
+for (const path of ['/robots.txt','/.well-known/apple-app-site-association','/apple-app-site-association','/favicon.ico','/css/site.css','/Toolbar.js']) {
+  const staticFile=await probe(path)
+  assert.equal(staticFile.status,200,path)
+  assert.deepEqual(staticFile.bytes,readFileSync('/var/www/html/advanced/api/web'+path),path)
+}
+assert.equal((await probe('/phpinfo.php')).status,404)
 assert.equal((await probe('/robots.txt', {host:'app.xrugc.com'})).status, 200)
 assert.equal((await probe('/v1/plugin/verify-token')).status, 401)
 assert.equal((await probe('/swagger')).status, 401)
