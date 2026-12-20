@@ -1,0 +1,32 @@
+{
+  "name": "xrugc-server-nodejs",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "license": "GPL-2.0-only",
+  "engines": {
+    "node": ">=24.7 <25"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "start": "node src/index.js",
+    "console": "node src/console/index.js",
+    "preflight": "node src/preflight.js"
+  },
+  "dependencies": {
+    "adm-zip": "0.6.1",
+    "bcryptjs": "3.0.3",
+    "busboy": "1.6.0",
+    "cos-nodejs-sdk-v5": "3.0.0",
+    "ioredis": "6.2.0",
+    "jose": "6.3.1",
+    "mime-types": "3.0.2",
+    "mysql2": "3.27.0",
+    "nodemailer": "10.6.8",
+    "pako": "2.1.0",
+    "qs": "6.17.2",
+    "swagger-ui-dist": "5.36.0",
+    "tencentcloud-sdk-nodejs-sts": "4.1.100",
+    "undici": "7.30.5"
+  }
+}

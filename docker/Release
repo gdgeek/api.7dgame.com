@@ -1,7 +1,7 @@
 # Dockerfile-app
 
 # Use PHP 8.5 with Apache for the base image
-FROM  php:8.5-apache
+FROM php:8.5-apache AS yii
 
 # Enable the Rewrite Apache mod
 RUN cd /etc/apache2/mods-enabled && \
@@ -91,3 +91,39 @@ COPY files/backend/web/robots.txt /var/www/html/advanced/backend/web/
 
 # Copy HTTP server config
 COPY ./docker/000-default.conf /etc/apache2/sites-available/
+
+# Only refs/heads/develop requests this target. Keep npm and its cache
+# outside the release image, and install only the API runtime dependencies.
+FROM node:24-bookworm-slim AS node-build
+WORKDIR /opt/xrugc-api
+COPY node-api/package.json node-api/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY node-api/src/ ./src/
+COPY node-api/test/ ./test/
+RUN --network=none XRUGC_PROVIDERS_LOOPBACK=1 npm test
+
+FROM yii AS develop-node
+COPY --from=node-build /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-build /opt/xrugc-api/package.json /opt/xrugc-api/
+COPY --from=node-build /opt/xrugc-api/node_modules/ /opt/xrugc-api/node_modules/
+COPY --from=node-build /opt/xrugc-api/src/ /opt/xrugc-api/src/
+COPY advanced/GIT_COMMIT advanced/BUILD_TIME /opt/xrugc-api/
+COPY docker/develop-node.mjs /opt/xrugc-api/
+COPY docker/develop-node-foreground /usr/local/bin/develop-node-foreground
+RUN set -eu; \
+    command -v setpriv; \
+    node --check /opt/xrugc-api/src/index.js; \
+    node --input-type=module -e "import '/opt/xrugc-api/src/app.js'"; \
+    test -s /opt/xrugc-api/GIT_COMMIT; \
+    test -s /opt/xrugc-api/BUILD_TIME; \
+    install -d -o www-data -g www-data -m 0750 /var/www/html/advanced/api/runtime/logs; \
+    a2enmod proxy_http; \
+    echo 'Define XRUGC_DEVELOP_NODE' > /etc/apache2/conf-enabled/xrugc-develop-node.conf; \
+    apache2ctl -t; \
+    mv /usr/local/bin/apache2-foreground /usr/local/bin/apache2-foreground-php; \
+    chmod 0755 /usr/local/bin/develop-node-foreground; \
+    ln -s develop-node-foreground /usr/local/bin/apache2-foreground
+HEALTHCHECK --interval=30s --timeout=12s --start-period=15s --retries=3 CMD ["setpriv","--reuid=www-data","--regid=www-data","--init-groups","--no-new-privs","node","/opt/xrugc-api/develop-node.mjs","health"]
+
+# Default, main and publish stay on the original Apache/PHP image.
+FROM yii AS release

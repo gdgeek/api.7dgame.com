@@ -1,0 +1,320 @@
+import { randomUUID } from 'node:crypto'
+import { stat } from 'node:fs/promises'
+import mime from 'mime-types'
+import { throttle } from '../identity/common.js'
+import { serialize, syncMetaResources } from '../scenes/models.js'
+import { decoded as decodePhp } from '../scenes/canonical.js'
+import { requireManagement, subtitlesEnabled } from './access.js'
+import { compactData, decoded, file, phototype, pick, resource, space, withSubtitleAvailability } from './models.js'
+import { initialize } from './initialization.js'
+import { placementErrors } from '../scenes/dependencies.js'
+import { storagePath } from './storage.js'
+import { fileRules, validateFields } from './validation.js'
+
+const models = {
+  file: {
+    table: 'file', render: file, owner: 'user_id', ...fileRules
+  },
+  resource: {
+    table: 'resource', render: resource, owner: 'author_id', required: ['name', 'type', 'file_id'],
+    text: ['name', 'type', 'uuid'], numbers: ['file_id', 'image_id'], json: ['info'], unique: ['uuid'],
+    search: 'ResourceSearch', exact: ['id', 'author_id', 'created_at', 'file_id', 'image_id'],
+    like: ['name', 'type', 'info']
+  },
+  space: {
+    table: 'space', render: space, owner: 'user_id', required: ['name', 'mesh_id'],
+    text: ['name'], numbers: ['mesh_id', 'image_id', 'file_id'], json: ['data']
+  },
+  prefab: {
+    table: 'meta', render: (ctx, row, query) => serialize(ctx, 'meta', row, query), owner: 'author_id',
+    text: ['title', 'uuid'], numbers: ['image_id'], json: ['info', 'data', 'events'], unique: ['uuid'],
+    search: 'MetaSearch', exact: ['id', 'author_id', 'updater_id', 'created_at', 'updated_at', 'prefab', 'image_id'],
+    like: ['title', 'info', 'data']
+  },
+  phototype: {
+    table: 'phototype', render: phototype, owner: 'author_id', required: ['title'],
+    text: ['title', 'type', 'uuid'], numbers: ['image_id', 'resource_id'], json: ['data', 'schema'], unique: ['uuid', 'type'],
+    search: 'PhototypeSearch', exact: ['id', 'author_id', 'created_at', 'updated_at', 'image_id', 'updater_id'],
+    like: ['title', 'data', 'uuid']
+  }
+}
+const isSubtitle = value => String(value).trim().toLowerCase() === 'subtitle'
+const scalar = value => ['string', 'number'].includes(typeof value)
+const quote = name => '\x60' + name + '\x60'
+
+async function byType(ctx) {
+  if (ctx.query.type == null) ctx.error(400, '缺少参数：type')
+  if (typeof ctx.query.type !== 'string') ctx.error(400, '"type"参数接收到无效的数据。')
+  const row = await ctx.db.one('SELECT * FROM phototype WHERE type=? LIMIT 1', [ctx.query.type])
+  if (!row) ctx.error(400, "Phototype with type '" + ctx.query.type + "' not found.")
+  return phototype(ctx, row, { fields: 'id,data,title', expand: 'resource' })
+}
+
+async function listing(ctx, model) {
+  const where = []
+  const args = []
+  const { table, owner, search, render } = model
+  // Yii registers the external ActiveController index before actionIndex.
+  // guard() has already required the file list route through RBAC. Its
+  // inventory is global, while file mutation still requires ownership.
+  if (['resource', 'space'].includes(table)) {
+    where.push(owner + '=?')
+    args.push(ctx.user.id)
+  }
+  if (table === 'meta') where.push('prefab=1')
+  if (table === 'resource') {
+    const { type } = ctx.query
+    if (typeof type === 'string') {
+      if (isSubtitle(type)) await requireManagement(ctx)
+      where.push('type=?')
+      args.push(type)
+    } else {
+      where.push("(type<>'subtitle' OR type IS NULL)")
+    }
+  }
+  if (search) {
+    const filter = ctx.query[search] ?? {}
+    for (const field of [...model.exact, ...model.like]) {
+      const value = filter[field]
+      if (!scalar(value) || value === '') continue
+      const like = model.like.includes(field)
+      where.push(quote(field) + (like ? ' LIKE ?' : '=?'))
+      args.push(like ? '%' + String(value).replace(/[\\%_]/g, '\\$&') + '%' : value)
+    }
+  }
+  const order = []
+  const sortable = ['id', 'created_at', owner, ...model.text, ...model.numbers, ...(model.json ?? []), ...(model.exact ?? [])]
+  if (table === 'space') order.push('id DESC')
+  for (const sort of String(ctx.query.sort ?? '').split(',')) {
+    const field = sort.replace(/^-/, '')
+    if (sortable.includes(field)) order.push(quote(field) + (sort.startsWith('-') ? ' DESC' : ' ASC'))
+  }
+  const from = ' FROM ' + table + (where.length ? ' WHERE ' + where.join(' AND ') : '')
+  const { total } = await ctx.db.one('SELECT COUNT(*) AS total' + from, args)
+  const { limit, offset } = ctx.paginate(Number(total))
+  const rows = await ctx.db.query('SELECT *' + from + (order.length ? ' ORDER BY ' + order.join(',') : '') +
+    ' LIMIT ? OFFSET ?', [...args, limit, offset])
+  if (table === 'resource') await withSubtitleAvailability(ctx, rows)
+  return Promise.all(rows.map(row => render(ctx, row, ctx.query)))
+}
+
+async function fileAccess(ctx, row, create) {
+  const path = URL.parse(row.url, 'http://local.invalid')?.pathname ?? ''
+  const subtitle = /^\/(?:storage\/(?:raw|store)\/)?subtitles\//.test(path)
+  if (String(row.key).startsWith('subtitles/') || (subtitle && !create)) ctx.error(403, '字幕文件由字幕资源接口维护。')
+  if (subtitle) await requireManagement(ctx)
+  if (!create && +row.user_id !== +ctx.user.id) ctx.error(403, 'You are not allowed to access this file')
+}
+
+async function find(ctx, model, write) {
+  const { table } = model
+  const id = ctx.params.id
+  const row = await ctx.db.one('SELECT * FROM ' + table + ' WHERE id=?' +
+    (table === 'meta' ? ' AND prefab=1' : '') + (write ? ' FOR UPDATE' : ''), [id])
+  if (!row) {
+    if (table === 'meta') ctx.error(404, 'Prefab not found')
+    if (table === 'resource' && ctx.route !== 'v1/resource/delete') ctx.error(404, 'Resource not found')
+    if (ctx.route === 'v1/file/update') ctx.error(404, 'File not found')
+    ctx.error(404, 'Object not found: ' + id)
+  }
+  if (table === 'file' && write) await fileAccess(ctx, row, false)
+  if (table === 'space' && +row.user_id !== +ctx.user.id) ctx.error(403, 'You do not have permission to access this space.')
+  if (table === 'meta' && write && +row.author_id !== +ctx.user.id) ctx.error(403, 'You are not allowed to modify this prefab')
+  if (table === 'resource') {
+    if (isSubtitle(row.type)) {
+      if (write) ctx.error(403, '请通过字幕资源接口管理该素材。')
+      await requireManagement(ctx)
+      if (+row.author_id !== +ctx.user.id) ctx.error(404, '字幕资源不存在。')
+    }
+    if (write && +row.author_id !== +ctx.user.id) ctx.error(403, 'You are not allowed to access this resource')
+  }
+  return row
+}
+
+function label(table, field) {
+  if (table === 'space' && field === 'name') return '名字'
+  if (table === 'phototype' && field === 'title') return '标题'
+  return field[0].toUpperCase() + field.slice(1).replace('_id', ' ID')
+}
+
+async function validate(ctx, model, row, values, previous) {
+  const errors = new Map()
+  const { table, numbers, unique = [] } = model
+  const invalid = (key, suffix) => {
+    if (!errors.has(key)) errors.set(key, label(table, key) + suffix)
+  }
+  validateFields(row, model, invalid)
+  if (table === 'resource') {
+    const issue = initialize(values, previous)
+    if (issue) errors.set('info', issue)
+  }
+  if (table === 'meta' && 'data' in values) {
+    const issues = await placementErrors(ctx.db, 'meta', values.data, previous?.data)
+    if (issues.length) errors.set('data', issues)
+  }
+  for (const key of unique) {
+    if (!row[key] || errors.has(key)) continue
+    const conflict = await ctx.db.one('SELECT id FROM ' + table + ' WHERE ' + key + '=? AND id<>? LIMIT 1', [row[key], row.id ?? 0])
+    if (conflict) invalid(key, '的值"' + row[key] + '"已经被占用了。')
+  }
+  const files = numbers.filter(key => key.endsWith('_id') && key !== 'resource_id' && row[key] != null &&
+    row[key] !== '' && !errors.has(key))
+  if (files.length) {
+    const records = await ctx.db.query('SELECT id,user_id,file.key FROM file WHERE id IN (?) FOR SHARE', [files.map(key => row[key])])
+    for (const key of files) {
+      const match = records.find(r => +r.id === +row[key])
+      if (table === 'resource' && +row[key] && (!match || +match.user_id !== +ctx.user.id || /^subtitles\//i.test(match.key))) {
+        ctx.error(403, 'Resources may only use files owned by the current user')
+      }
+      if (!match) invalid(key, '是无效的。')
+    }
+  }
+  if (table === 'phototype' && row.resource_id != null && !errors.has('resource_id') &&
+      !await ctx.db.one('SELECT id FROM resource WHERE id=?', [row.resource_id])) invalid('resource_id', '是无效的。')
+  if (errors.size) {
+    if (table === 'meta') return Object.fromEntries([...errors].map(([key, value]) => [key, Array.isArray(value) ? value : [value]]))
+    ctx.status(422)
+    return [...errors].map(([field, message]) => ({ field, message }))
+  }
+}
+
+// Avoid fetching client-controlled external URLs to infer file metadata.
+export async function fillFileAttributes(ctx, values) {
+  const path = URL.parse(values.url, 'http://local.invalid')?.pathname ?? ''
+  const local = /^\/storage\/(store|derived)\/(.+)$/.exec(path)
+  if (values.size == null && local) {
+    let key
+    try { key = decodeURIComponent(local[2]) } catch { ctx.error(400, '非法文件路径') }
+    const filePath = await storagePath(ctx, local[1], key)
+    const info = await stat(filePath, { throwIfNoEntry: false })
+    if (info?.isFile()) values.size = info.size
+  }
+  values.type ??= mime.lookup(values.filename || path) || 'application/octet-stream'
+  values.md5 ??= ''
+  return values
+}
+
+async function deduplicate(ctx, row) {
+  if (typeof row.key !== 'string' || !row.key.trim()) return
+  const previous = await ctx.db.query('SELECT * FROM file WHERE user_id=? AND file.key=? ORDER BY id DESC',
+    [ctx.user.id, row.key.trim()])
+  const url = String(row.url ?? '').split('?')[0]
+  const hit = previous.find(r => !url || url === String(r.url).split('?')[0])
+  if (hit && !url) await fileAccess(ctx, hit, true)
+  return hit
+}
+
+async function save(ctx, model, previous) {
+  const { table, owner, render, json = [] } = model
+  const values = pick(ctx.body, [...model.text, ...model.numbers, ...json])
+  if (!previous) values[owner] = ctx.user.id
+  if (owner === 'author_id') values.updater_id = ctx.user.id
+  const row = { ...previous, ...values }
+  if (table === 'file') {
+    await fileAccess(ctx, row, !previous)
+    if (!previous) {
+      const hit = await deduplicate(ctx, row)
+      if (hit) return render(ctx, hit, ctx.query)
+    }
+  }
+  if (table === 'meta') values.prefab = 1
+  if (table === 'resource') {
+    if (isSubtitle(row.type)) ctx.error(403, '请通过字幕资源接口管理该素材。')
+    if (!previous && !values.uuid) values.uuid = randomUUID()
+  }
+  if (table === 'space') {
+    values.data = compactData(Object.hasOwn(values, 'data') ? values.data : decoded(row.data), row.image_id)
+    // Develop's Space::beforeValidate encodes arrays before Yii binds the
+    // JSON column. Keep that scalar representation stable across updates.
+    if (values.data && typeof values.data === 'object') {
+      const data = decodePhp(JSON.stringify(values.data), true)
+      values.data = JSON.stringify(data).replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029')
+    }
+    // SpaceController retains Yii's built-in CreateAction, so its custom
+    // actionCreate() duplicate lookup is never dispatched over HTTP.
+  }
+  const errors = await validate(ctx, model, row, values, previous)
+  if (errors) return errors
+  if (!previous && table === 'file') {
+    // Yii File::beforeInsert tries get_headers when either metadata item is
+    // absent. A relative URL cannot supply headers and the insert fails.
+    if ((values.size == null || values.type == null) && !/^https?:\/\//i.test(values.url)) {
+      ctx.error(500, '服务器内部错误。')
+    }
+    await fillFileAttributes(ctx, values)
+  }
+  for (const key of model.numbers) {
+    if (Object.hasOwn(values, key)) values[key] = values[key] === '' || values[key] == null ? null : Number(values[key])
+  }
+  for (const key of json) {
+    if (Object.hasOwn(values, key)) values[key] = values[key] == null ? null : JSON.stringify(values[key])
+  }
+  const timed = ['meta', 'phototype'].includes(table)
+  let id = previous?.id
+  if (!previous) {
+    const insert = 'INSERT INTO ' + table + ' SET ?' + (timed ? ',created_at=NOW(),updated_at=NOW()' : '')
+    id = (await ctx.db.query(insert, [values])).insertId
+    if (table !== 'meta') ctx.status(201)
+    if (table === 'phototype' || table === 'space') ctx.header('Location', ctx.host + ctx.path + '/' + id)
+  } else if (Object.keys(values).length) {
+    await ctx.db.query('UPDATE ' + table + ' SET ?' + (timed ? ',updated_at=NOW()' : '') + ' WHERE id=?', [values, id])
+    if (table === 'resource' && subtitlesEnabled(ctx.env) && ['audio', 'video'].includes(previous.type) && !['audio', 'video'].includes(row.type)) {
+      await ctx.db.query('DELETE FROM resource_subtitle WHERE media_resource_id=?', [id])
+    }
+  }
+  const saved = await ctx.db.one('SELECT * FROM ' + table + ' WHERE id=?', [id])
+  if (table === 'meta') await syncMetaResources(ctx, saved)
+  // Yii returns the current ActiveRecord. Until refreshed its attributes keep
+  // the caller's JSON key order and TimestampBehavior's SQL expressions.
+  const result = !previous && ['space', 'phototype'].includes(table)
+    ? { ...values, id } : { ...saved, ...values }
+  // In-memory attributes keep numeric strings passed to load(). MySQL
+  // casts the actual column value, so subsequent reads return integers.
+  for (const key of model.numbers) {
+    if (Object.hasOwn(ctx.body, key)) result[key] = ctx.body[key]
+  }
+  if (table === 'file' && !previous && !Object.hasOwn(ctx.body, 'md5')) delete result.md5
+  if (table === 'resource' && !previous) result.created_at = null
+  if (timed) {
+    result.updated_at = { expression: 'NOW()', params: [] }
+    if (!previous) result.created_at = result.updated_at
+  }
+  return render(ctx, result, ctx.query)
+}
+
+async function remove(ctx, model, previous) {
+  const { table } = model
+  await ctx.db.query('DELETE FROM ' + table + ' WHERE id=?', [previous.id])
+  if (table === 'meta') return model.render(ctx, previous, ctx.query)
+  if (table === 'resource') {
+    for (const fileId of new Set([previous.file_id, previous.image_id].filter(Boolean))) {
+      await ctx.db.query('DELETE FROM file WHERE id=? AND user_id=? AND NOT EXISTS (SELECT 1 FROM resource WHERE file_id=? OR image_id=?)',
+        [fileId, ctx.user.id, fileId, fileId])
+    }
+  }
+  ctx.status(204)
+  return null
+}
+
+export const crudRoutes = { 'v1/phototype/by-type': byType }
+for (const [domain, model] of Object.entries(models)) {
+  for (const action of ['index', 'view', 'create', 'update', 'delete']) {
+    crudRoutes['v1/' + domain + '/' + action] = async ctx => {
+      if (domain === 'file') {
+        const limited = await throttle(ctx, 'rate_limit:ip:user_' + ctx.user.id, 100, 60)
+        if (limited) return limited
+      }
+      if (action === 'index') return listing(ctx, model)
+      if (action === 'view') {
+        const row = await find(ctx, model, false)
+        if (domain === 'resource') await withSubtitleAvailability(ctx, [row])
+        return model.render(ctx, row, ctx.query)
+      }
+      return ctx.db.transaction(async db => {
+        const tx = { ...ctx, db }
+        const previous = action === 'create' ? null : await find(tx, model, true)
+        return action === 'delete' ? remove(tx, model, previous) : save(tx, model, previous)
+      })
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+    "api\\modules\\v1\\models\\Version": true,
+    "api\\modules\\v1\\models\\Meta": true,
+    "api\\modules\\v1\\models\\Verse": true,
+    "api\\modules\\v1\\models\\Tags": true,
+    "api\\modules\\v1\\models\\Property": true,
+    "api\\modules\\v1\\models\\VerseProperty": true
+}

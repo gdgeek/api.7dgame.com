@@ -369,7 +369,12 @@ jobs:
           TASK51_RELEASE_IMAGE="hkccr.ccs.tencentyun.com/gdgeek/api:${BRANCH_NAME}"
           remote_head=$(git ls-remote --exit-code origin "${GITHUB_REF}" | awk '{print $1}')
           test "${remote_head}" = "${{ github.sha }}"
+          target=release
+          if [ "${GITHUB_REF}" = refs/heads/develop ]; then
+            target=develop-node
+          fi
           docker build \
+            --target "${target}" \
             --label "org.opencontainers.image.revision=${{ github.sha }}" \
             -t "${TASK51_RELEASE_IMAGE}" \
             -f docker/Release \
@@ -829,6 +834,10 @@ jobs:
             exit 1
           fi
           container_id=''
+
+      - name: Smoke Node main API in develop image
+        if: github.ref == 'refs/heads/develop'
+        run: bash scripts/ci/smoke-develop-node.sh "${TASK51_RELEASE_IMAGE}"
 
       - name: Push Docker Image
         run: |
