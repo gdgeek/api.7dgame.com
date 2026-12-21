@@ -137,7 +137,10 @@ async function lookup(ctx, raw) {
 }
 
 export async function revokeUserSessions(ctx, userId) {
+  const shared = sharedWritePhase(ctx.env) !== 'off'
+  const keys = shared ? ['refresh_token', 'auth:session-version:v1:' + userId] : ['refresh_token']
   return ctx.redis.eval(`
+    if KEYS[2] then redis.call('INCR',KEYS[2]) end
     local removed = 0
     for _,id in ipairs(redis.call('LRANGE',KEYS[1],0,-1)) do
       local key = KEYS[1] .. ':a:' .. id
@@ -147,7 +150,7 @@ export async function revokeUserSessions(ctx, userId) {
       end
     end
     return removed
-  `, 1, 'refresh_token', userId)
+  `, keys.length, ...keys, userId)
 }
 
 async function login(ctx) {

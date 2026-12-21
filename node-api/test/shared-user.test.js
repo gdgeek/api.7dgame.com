@@ -142,8 +142,8 @@ test('IAM token reuse is opt-in for shared revocation only, with explicit creden
   const env = ctx.env
   delete env.IDENTITY_INTERNAL_API_TOKEN
   let revoked = 0
-  ctx.redis = { eval: async (_, count, key, uid) => {
-    assert.deepEqual([count, key, uid], [1, 'refresh_token', 12])
+  ctx.redis = { eval: async (_, count, key, version, uid) => {
+    assert.deepEqual([count, key, version, uid], [2, 'refresh_token', 'auth:session-version:v1:12', 12])
     revoked++
     return 1
   } }

@@ -88,10 +88,20 @@ const unavailable = ctx => ctx.error(503, 'Login code storage is temporarily una
 // Redis record could expose the same code again through the dual-write DB.
 // Do not release a claim after an ambiguous upstream token issuance.
 const claimedKey = raw => 'auth:login-code:claimed:v1:' + digest(raw)
+const codeVersion = raw => 'auth:login-code:version:v1:' + digest(raw)
+const sessionVersion = user => 'auth:session-version:v1:' + user
+const versionMatches = `
+  local version = redis.call('GET', KEYS[3]) or '0'
+  if not string.match(version, '^%d+$') or version ~= (redis.call('GET', KEYS[2]) or '0') then return 0 end
+`
 export async function claimCode(ctx, raw, record) {
   if (sharedWritePhase(ctx.env) === 'off') return true
+  if (!Number.isSafeInteger(+record.user_id) || +record.user_id <= 0 || !(record.expires_at > now())) return false
   try {
-    return await ctx.redis.set(claimedKey(raw), '1', 'EX', 300, 'NX') === 'OK' && record.expires_at > now()
+    const claimed = await ctx.redis.eval(versionMatches +
+      "return redis.call('SET', KEYS[1], '1', 'EX', 300, 'NX')",
+      3, claimedKey(raw), codeVersion(raw), sessionVersion(record.user_id))
+    return claimed === 'OK' && record.expires_at > now()
   } catch {
     unavailable(ctx)
   }
@@ -160,6 +170,16 @@ async function issue(ctx) {
     const save = async db => {
       if (db && !await db.one('SELECT id FROM user WHERE id=? FOR UPDATE', [user])) throw new Error('No user')
       const issued = settings.write === 'database' ? now() : Number((await ctx.redis.time())[0])
+      if (sharedWritePhase(ctx.env) !== 'off') {
+        // All readers, including Y1, check the same version before consuming.
+        // Record it before either store can expose the code.
+        const saved = await ctx.redis.eval(`
+          local version = redis.call('GET', KEYS[2]) or '0'
+          if not string.match(version, '^%d+$') then return redis.error_reply('Bad session version') end
+          return redis.call('SET', KEYS[1], version, 'EX', 300, 'NX')
+        `, 2, codeVersion(key), sessionVersion(user))
+        if (saved !== 'OK') return null
+      }
       if (settings.write !== 'database') {
         const payload = JSON.stringify({ v: 1, user_id: user, issued_at: issued, expires_at: issued + 60,
           purpose: 'web-device-login', issuer: 'main-api', context: frontendContext(ctx) })
@@ -193,7 +213,9 @@ async function status(ctx) {
   if (!row || row.user_id !== +ctx.user.id) return { ...base, active: false, reason: 'not_found' }
   if (sharedWritePhase(ctx.env) !== 'off') {
     try {
-      if (await ctx.redis.exists(claimedKey(key))) return { ...base, active: false, reason: 'not_found' }
+      const valid = await ctx.redis.eval(versionMatches + "return 1 - redis.call('EXISTS', KEYS[1])",
+        3, claimedKey(key), codeVersion(key), sessionVersion(row.user_id))
+      if (valid !== 1) return { ...base, active: false, reason: 'not_found' }
     } catch {
       unavailable(ctx)
     }

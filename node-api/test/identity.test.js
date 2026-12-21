@@ -7,8 +7,8 @@ import { join } from 'node:path'
 import { decodeJwt } from 'jose'
 import { Redis } from 'ioredis'
 import { authenticate, can, routes } from '../src/identity/index.js'
-import { accessToken, requireCredentials } from '../src/identity/auth.js'
-import { codeSettings, normalizeCode, resolveCode } from '../src/identity/codes.js'
+import { accessToken, requireCredentials, revokeUserSessions } from '../src/identity/auth.js'
+import { claimCode, codeSettings, normalizeCode, resolveCode } from '../src/identity/codes.js'
 import { digest, hashPassword, localDate, now, passwordErrors } from '../src/identity/common.js'
 import { error } from '../src/http.js'
 
@@ -204,6 +204,21 @@ test('real Redis Yii hash/list records, concurrent rotation, logout and QR expir
   const key = 'auth:login-code:v1:code:' + digest(issued.key)
   await redis.pexpire(key, 239999)
   assert.equal((await resolveCode(ctx, issued.key)).expires_in, 0)
+  ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'accounts'
+  const issue = () => routes['v1/tools/user-linked'](ctx)
+  const stale = await issue()
+  const version = 'auth:session-version:v1:14'
+  assert.equal(await redis.get('auth:login-code:version:v1:' + digest(stale.key)), '0')
+  await revokeUserSessions(ctx, 14)
+  assert.equal(await redis.get(version), '1')
+  assert.equal(await redis.ttl(version), -1)
+  assert.equal(await claimCode(ctx, stale.key, await resolveCode(ctx, stale.key)), false)
+  const current = await issue()
+  assert.equal(await redis.get('auth:login-code:version:v1:' + digest(current.key)), '1')
+  assert.equal(await claimCode(ctx, current.key, await resolveCode(ctx, current.key)), true)
+  assert.equal(await claimCode(ctx, current.key, await resolveCode(ctx, current.key)), false)
+  await redis.del(version, ...[stale,current].flatMap(({key}) =>
+    ['v1:code', 'version:v1', 'claimed:v1'].map(s => 'auth:login-code:' + s + ':' + digest(key))))
   await redis.del(key, 'auth:login-code:v1:issue-rate:user-linked-issue:user_14',
     'rate_limit:login:127.0.0.1', 'rate_limit:ip:127.0.0.1', 'refresh_token', 'refresh_token:s:id')
 })

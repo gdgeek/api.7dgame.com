@@ -89,11 +89,12 @@ test('health fails closed on invalid Redis memory data, threshold breaches or ev
 test('one shared QR claim covers every reader and writer mode without storing the raw code', async () => {
   const marks = new Set()
   const raw = 'fixture-login-code'
-  const expires = { expires_at: now() + 60 }
+  const expires = { user_id: 14, expires_at: now() + 60 }
   const ctx = { env: {}, error, redis: {
-    async set(key, ...options) {
+    async eval(script, count, key, codeVersion, version) {
       assert.equal(key, 'auth:login-code:claimed:v1:' + digest(raw))
-      assert.deepEqual(options, ['1', 'EX', 300, 'NX'])
+      assert.deepEqual([count,codeVersion,version], [3,'auth:login-code:version:v1:'+digest(raw),'auth:session-version:v1:14'])
+      assert.match(script, /'EX', 300, 'NX'/)
       if (marks.has(key)) return null
       marks.add(key)
       return 'OK'
@@ -112,7 +113,7 @@ test('one shared QR claim covers every reader and writer mode without storing th
   marks.clear()
   ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'accounts'
   assert.equal(await claimCode(ctx, raw, { expires_at: now() - 1 }), false)
-  ctx.redis.set = async () => { throw new Error('Redis unavailable') }
+  ctx.redis.eval = async () => { throw new Error('Redis unavailable') }
   await assert.rejects(claimCode(ctx, raw, expires), { status: 503 })
 })
 
@@ -125,7 +126,8 @@ test('a rejected account cannot claim a QR code and uncertain Identity issuance 
       IDENTITY_TOKEN_ISSUANCE_INTERNAL_API_TOKEN: 'fixture' },
     db: { one: async sql => sql.includes('user_linked') ? { user_id: 14, issued: now() } : { id: 14, status },
       query: async () => [] },
-    redis: { set: async () => {
+    redis: { eval: async script => {
+      if (script.includes('EXISTS')) return Number(!claimed)
       if (claimed) return null
       claimed = true
       return 'OK'
