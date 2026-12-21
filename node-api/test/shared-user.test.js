@@ -58,7 +58,7 @@ async function tokens(t, ctx) {
   await writeFile(ctx.env.JWT_PUB_KEY, pair.publicKey.export({ type: 'spki', format: 'pem' }))
   ctx.db.one = async () => ({ id: 7, status: 10 })
   ctx.db.query = async () => []
-  ctx.redis = { eval: async () => [1, 1, now() + 60, 60] }
+  ctx.redis = { get: async () => null, eval: async () => [1, 1, now() + 60, 60] }
   const token = await accessToken(ctx, ctx.user)
   ctx.req.headers.authorization = 'Bearer ' + token
   return token
@@ -407,11 +407,10 @@ test('legacy refresh touches only the verified account, then rechecks status bef
   const { ctx, call, requests, response } = fixture(t)
   await tokens(t, ctx)
   let rotates = 0
-  ctx.redis.eval = async (_, count, key, id, hash) => {
+  ctx.redis.eval = async (_, count, key, id, hash, priorHash, version) => {
     if (key.startsWith('rate_limit:')) return [1, 1, now() + 60, 60]
     if (id === digest('fixture')) return ['id','3','key',id,'user_id','7']
-    assert.equal(id, '3')
-    assert.equal(hash, digest('fixture'))
+    assert.deepEqual([count, id, hash, priorHash, version], [2, 'auth:session-version:v1:7', '3', digest('fixture'), 0])
     return ++rotates
   }
   const refresh = () => call('POST', '/v1/auth/refresh', { refreshToken: 'fixture', id: 99 })

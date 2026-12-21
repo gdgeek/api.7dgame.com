@@ -206,6 +206,9 @@ test('real Redis Yii hash/list records, concurrent rotation, logout and QR expir
   assert.equal((await resolveCode(ctx, issued.key)).expires_in, 0)
   ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'accounts'
   const issue = () => routes['v1/tools/user-linked'](ctx)
+  ctx.req.headers.authorization = 'Bearer ' + token.accessToken
+  ctx.user = await authenticate(ctx)
+  assert.equal(ctx.user.sessionVersion, 0)
   const stale = await issue()
   const version = 'auth:session-version:v1:14'
   assert.equal(await redis.get('auth:login-code:version:v1:' + digest(stale.key)), '0')
@@ -213,6 +216,11 @@ test('real Redis Yii hash/list records, concurrent rotation, logout and QR expir
   assert.equal(await redis.get(version), '1')
   assert.equal(await redis.ttl(version), -1)
   assert.equal(await claimCode(ctx, stale.key, await resolveCode(ctx, stale.key)), false)
+  assert.equal(await authenticate(ctx), null)
+  await assert.rejects(issue(), { status: 503 })
+  ctx.req.headers.authorization = 'Bearer ' + await accessToken(ctx, user)
+  ctx.user = await authenticate(ctx)
+  assert.equal(ctx.user.sessionVersion, 1)
   const current = await issue()
   assert.equal(await redis.get('auth:login-code:version:v1:' + digest(current.key)), '1')
   assert.equal(await claimCode(ctx, current.key, await resolveCode(ctx, current.key)), true)

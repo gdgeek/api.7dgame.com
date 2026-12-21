@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { jwtVerify, SignJWT } from 'jose'
 import { deviceAssignmentsAllowed, digest, ensureUserInfo, isId, localDate, now, randomKey, roleNames, throttle, verifyPassword } from './common.js'
 import { auditLogin, canFallback, providerAuth, sharedWritePhase, touchSharedUser, useIdentity } from './provider.js'
-import { claimCode, normalizeCode, resolveCode } from './codes.js'
+import { claimCodeVersion, normalizeCode, resolveCode } from './codes.js'
 
 function deviceId(record) {
   if (record.auth_method === undefined && record.device_sn_id === undefined) return null
@@ -43,7 +43,23 @@ async function userFromToken(ctx, token) {
     return null
   }
   if (payload.iat > now() + 10 || (payload.uid != null && payload.sub != null && String(payload.uid) !== payload.sub)) return null
-  return findUser(ctx, payload.uid ?? payload.sub, deviceId(payload), false)
+  const user = await findUser(ctx, payload.uid ?? payload.sub, deviceId(payload), false)
+  if (user && sharedWritePhase(ctx.env) !== 'off') {
+    const version = Object.hasOwn(payload, 'session_version') ? payload.session_version : 0
+    if (!Number.isSafeInteger(version) || version < 0 || version !== await currentVersion(ctx, user.id)) return null
+    Object.defineProperty(user, 'sessionVersion', { value: version })
+  }
+  return user
+}
+
+async function currentVersion(ctx, uid) {
+  try {
+    const value = await ctx.redis.get('auth:session-version:v1:' + uid) ?? '0'
+    if (/^(0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(+value)) return +value
+  } catch {
+    // Do not authenticate against an unavailable version store.
+  }
+  ctx.error(503, 'Session verification is temporarily unavailable.')
 }
 
 export function requireCredentials(ctx) {
@@ -52,7 +68,7 @@ export function requireCredentials(ctx) {
   }
 }
 
-export async function accessToken(ctx, user, session = randomKey(), issued = now()) {
+export async function accessToken(ctx, user, session = randomKey(), issued = now(), version) {
   const key = createPrivateKey(await readFile(ctx.env.JWT_KEY || '/var/www/.ssh/jwt-key.pem'))
   const origin = (ctx.req.socket?.encrypted ? 'https://' : 'http://') + ctx.req.headers.host
   // A legacy refresh can land on either API host. Use the canonical Identity
@@ -60,7 +76,9 @@ export async function accessToken(ctx, user, session = randomKey(), issued = now
   const shared = sharedWritePhase(ctx.env) !== 'off'
   const issuer = (shared && ctx.env.IDENTITY_SHARED_JWT_ISSUER?.trim()) || origin
   const audience = (shared && ctx.env.IDENTITY_SHARED_JWT_AUDIENCE?.trim()) || ctx.env.JWT_AUDIENCE || origin
-  return new SignJWT({ uid: +user.id, session_id: session, ...user.authContext })
+  const claims = { uid: +user.id, session_id: session, ...user.authContext }
+  if (shared) claims.session_version = version ?? await currentVersion(ctx, user.id)
+  return new SignJWT(claims)
     .setProtectedHeader({ typ: 'JWT', alg: 'ES256' })
     .setIssuer(issuer).setAudience(audience)
     .setJti(randomKey()).setSubject(String(user.id))
@@ -73,6 +91,7 @@ export async function accessToken(ctx, user, session = randomKey(), issued = now
 // script so a concurrent logout or another rotation cannot mint a second token.
 const rotate = `
 local prefix = KEYS[1]
+if KEYS[2] and (redis.call('GET',KEYS[2]) or '0') ~= ARGV[3] then return 0 end
 if ARGV[1] ~= '' then
   local old = prefix .. ':a:' .. ARGV[1]
   if redis.call('HGET',old,'key') ~= ARGV[2] or redis.call('HEXISTS',old,'revoked_at') == 1 then return 0 end
@@ -82,17 +101,22 @@ if ARGV[1] ~= '' then
   redis.call('LREM',prefix,0,ARGV[1])
 end
 local id = redis.call('INCR', prefix .. ':s:id')
-redis.call('HSET',prefix .. ':a:' .. id,'id',id,unpack(ARGV,3))
+redis.call('HSET',prefix .. ':a:' .. id,'id',id,unpack(ARGV,KEYS[2] and 4 or 3))
 redis.call('RPUSH',prefix,id)
 return id
 `
 
-export async function issue(ctx, user, { session = randomKey(), old, captureRequest = true } = {}) {
+export async function issue(ctx, user, { session = randomKey(), old, captureRequest = true, sessionVersion } = {}) {
   // SessionService reauthorizes an SN session at issuance. A disablement
   // or role change can happen while the legacy refresh saves the user.
   const sn = deviceId(user.authContext ?? {})
-  if ((sn !== null || sharedWritePhase(ctx.env) !== 'off') && !await findUser(ctx, user.id, sn, true)) {
-    ctx.error(401, sn !== null ? 'Device SN authorization is unavailable or invalid.' : 'Account is unavailable.')
+  const shared = sharedWritePhase(ctx.env) !== 'off'
+  const version = shared ? sessionVersion ?? await currentVersion(ctx, user.id) : undefined
+  if (sn !== null || shared) {
+    const fresh = await findUser(ctx, user.id, sn, true)
+    if (!fresh || (shared && user.password_hash && user.password_hash !== fresh.password_hash)) {
+      ctx.error(401, sn !== null ? 'Device SN authorization is unavailable or invalid.' : 'Account is unavailable.')
+    }
   }
   const issued = now()
   const refreshToken = randomKey(48)
@@ -104,8 +128,9 @@ export async function issue(ctx, user, { session = randomKey(), old, captureRequ
     ...(captureRequest && { ip: ctx.ip, user_agent: ctx.req.headers['user-agent'] }),
     ...user.authContext,
   }
-  const access = await accessToken(ctx, user, session, issued)
-  const id = await ctx.redis.eval(rotate, 1, 'refresh_token', old?.id ?? '', old?.key ?? '',
+  const access = await accessToken(ctx, user, session, issued, version)
+  const keys = shared ? ['refresh_token', 'auth:session-version:v1:' + user.id] : ['refresh_token']
+  const id = await ctx.redis.eval(rotate, keys.length, ...keys, old?.id ?? '', old?.key ?? '', ...(shared ? [version] : []),
     ...Object.entries(record).filter(([, value]) => value != null).flat())
   if (!id) ctx.error(401, 'Refresh token is invalid.')
   return { accessToken: access, expires: localDate(issued + 10800), refreshToken }
@@ -192,25 +217,28 @@ async function logout(ctx) {
   return true
 }
 
-export async function issueUserToken(ctx, user) {
+export async function issueUserToken(ctx, user, sessionVersion) {
   if (useIdentity(ctx)) {
     let token
     try {
-      token = await providerAuth(ctx, 'issue-user-token', { legacyUserId: +user.id })
+      token = await providerAuth(ctx, 'issue-user-token', { legacyUserId: +user.id, sessionVersion })
     } catch (err) {
       if (!canFallback(ctx) || sharedWritePhase(ctx.env) !== 'off') throw err
     }
     if (token === null) ctx.error(401, 'Identity provider rejected device authorization.')
     if (token) return token
   }
-  return issue(ctx, user)
+  return issue(ctx, user, { sessionVersion })
 }
 
 async function exchangeCode(ctx, code, failure) {
   const record = await resolveCode(ctx, code)
   if (record?.expires_in) {
     const user = await findUser(ctx, record.user_id, null, true)
-    if (user && await claimCode(ctx, code, record)) return issueUserToken(ctx, user)
+    if (user) {
+      const claim = await claimCodeVersion(ctx, code, record)
+      if (claim) return issueUserToken(ctx, user, claim.sessionVersion)
+    }
   }
   ctx.error(401, failure)
 }

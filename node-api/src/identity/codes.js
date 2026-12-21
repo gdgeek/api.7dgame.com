@@ -95,13 +95,18 @@ const versionMatches = `
   if not string.match(version, '^%d+$') or version ~= (redis.call('GET', KEYS[2]) or '0') then return 0 end
 `
 export async function claimCode(ctx, raw, record) {
-  if (sharedWritePhase(ctx.env) === 'off') return true
+  return Boolean(await claimCodeVersion(ctx, raw, record))
+}
+
+export async function claimCodeVersion(ctx, raw, record) {
+  if (sharedWritePhase(ctx.env) === 'off') return {}
   if (!Number.isSafeInteger(+record.user_id) || +record.user_id <= 0 || !(record.expires_at > now())) return false
   try {
     const claimed = await ctx.redis.eval(versionMatches +
-      "return redis.call('SET', KEYS[1], '1', 'EX', 300, 'NX')",
+      "if redis.call('SET', KEYS[1], '1', 'EX', 300, 'NX') then return version end",
       3, claimedKey(raw), codeVersion(raw), sessionVersion(record.user_id))
-    return claimed === 'OK' && record.expires_at > now()
+    if (typeof claimed !== 'string' || !Number.isSafeInteger(+claimed) || record.expires_at <= now()) return false
+    return { sessionVersion: +claimed }
   } catch {
     unavailable(ctx)
   }
@@ -176,8 +181,9 @@ async function issue(ctx) {
         const saved = await ctx.redis.eval(`
           local version = redis.call('GET', KEYS[2]) or '0'
           if not string.match(version, '^%d+$') then return redis.error_reply('Bad session version') end
+          if version ~= ARGV[1] then return redis.error_reply('Session expired') end
           return redis.call('SET', KEYS[1], version, 'EX', 300, 'NX')
-        `, 2, codeVersion(key), sessionVersion(user))
+        `, 2, codeVersion(key), sessionVersion(user), ctx.user.sessionVersion ?? 0)
         if (saved !== 'OK') return null
       }
       if (settings.write !== 'database') {

@@ -97,7 +97,7 @@ test('one shared QR claim covers every reader and writer mode without storing th
       assert.match(script, /'EX', 300, 'NX'/)
       if (marks.has(key)) return null
       marks.add(key)
-      return 'OK'
+      return '0'
     },
   } }
   assert.equal(await claimCode(ctx, raw, expires), true)
@@ -130,7 +130,7 @@ test('a rejected account cannot claim a QR code and uncertain Identity issuance 
       if (script.includes('EXISTS')) return Number(!claimed)
       if (claimed) return null
       claimed = true
-      return 'OK'
+      return '4'
     }, exists: async () => Number(claimed) },
     req: { headers: {} }, body: { refreshToken: 'web_fixture' }, query: { key: 'fixture' },
     user: { id: 14 }, can: async () => true, header() {}, error,
@@ -145,5 +145,6 @@ test('a rejected account cannot claim a QR code and uncertain Identity issuance 
   ctx.body.refreshToken = 'https://example.test/?web_fixture'
   await assert.rejects(exchange(), { status: 401 })
   assert.equal(issue.mock.callCount(), 1)
+  assert.equal(JSON.parse(issue.mock.calls[0].arguments[1].body).sessionVersion, 4)
   assert.equal((await routes['v1/tools/user-linked-status'](ctx)).active, false)
 })
