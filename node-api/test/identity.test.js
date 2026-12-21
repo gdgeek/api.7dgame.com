@@ -173,7 +173,7 @@ test('user, password, internal identity and retired SN boundaries', async () => 
 test('real Redis Yii hash/list records, concurrent rotation, logout and QR expiry', {
   skip: process.env.TEST_IDENTITY_REDIS !== '1',
 }, async t => {
-  const redis = new Redis({ host: '127.0.0.1', port: 18327, db: 12, maxRetriesPerRequest: 1 })
+  const redis = new Redis({ host: '127.0.0.1', port: Number(process.env.TEST_IDENTITY_REDIS_PORT || 18327), db: 12, maxRetriesPerRequest: 1 })
   t.after(() => redis.disconnect())
   assert.equal(await redis.dbsize(), 0)
   const ctx = context()

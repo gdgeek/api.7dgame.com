@@ -129,7 +129,8 @@ test('dispatches the Identity JSON callback without an end-user session or a lis
   const { env, mailer, body, req: { headers }, outbox } = fixture()
   const server = application({ env, mailer })
   const req = Object.assign(Readable.from([Buffer.from(JSON.stringify({ ...body, locale: 'zh-CN' }))]), {
-    method: 'POST', headers, url: '/' + route, socket: { remoteAddress: '127.0.0.1' },
+    method: 'POST', headers: { ...headers, host: 'api.internal' }, headersDistinct: { host: ['api.internal'] },
+    url: '/' + route, socket: { remoteAddress: '127.0.0.1' },
   })
   const res = new ServerResponse(req)
   let reply = ''

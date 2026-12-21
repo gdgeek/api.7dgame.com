@@ -130,14 +130,12 @@ export function context(req, res, services) {
   const rawPath = index < 0 ? req.url : req.url.slice(0, index)
   let path
   try { path = decodeURIComponent(rawPath) } catch { path = '' }
-  // Apache also accepts PATH_INFO requests through the front controller.
+  // Preserve existing PATH_INFO clients.
   const routePath = path.startsWith('/index.php/') ? path.slice(10) : path
   const host = (req.socket.encrypted ? 'https://' : 'http://') + req.headers.host
-  const peer = req.socket.remoteAddress?.replace(/^::ffff:/, '')
-  const source = req.headers['x-api-remote-addr']
-  // Only the same-container Apache listener overwrites this header.
-  const ip = services.env?.API_APACHE_PROXY === '1' && (peer === '127.0.0.1' || peer === '::1')
-    && typeof source === 'string' && isIP(source) ? source.replace(/^::ffff:/, '') : peer
+  // The API owns the public socket. No forwarding header is authoritative,
+  // including on loopback where a stale proxy setting used to enable one.
+  const ip = req.socket.remoteAddress?.replace(/^::ffff:/, '')
   const ctx = {
     ...services, host, req, res, path, rawPath, ip,
     query: parse(index < 0 ? '' : req.url.slice(index + 1)), ...match(req.method, routePath),

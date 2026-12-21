@@ -1,8 +1,7 @@
 import { clearCors } from './http.js'
 import { randomUUID } from 'node:crypto'
 import { access, constants, readFile } from 'node:fs/promises'
-import phpProfile from './php-profile.json' with { type: 'json' }
-import modelClasses from './model-classes.json' with { type: 'json' }
+import { getHeapStatistics } from 'node:v8'
 import { join } from 'node:path'
 import swaggerUi from 'swagger-ui-dist'
 import translations from './translations.json' with { type: 'json' }
@@ -91,7 +90,7 @@ export async function health(ctx) {
   if (down) ctx.status(503)
   const timestamp = new Date(Date.now() + 28800000).toISOString().slice(0, 19) + '+08:00'
   const phase = sharedWritePhase(env)
-  return { status: down ? 'unhealthy' : 'healthy', timestamp, checks, gitCommit: env.GIT_COMMIT, version: env.BUILD_TIME,
+  return { status: down ? 'unhealthy' : 'healthy', timestamp, checks, runtime: 'nodejs', gitCommit: env.GIT_COMMIT, version: env.BUILD_TIME,
     ...(phase === 'off' ? {} : { sharedWritePhase: phase }) }
 }
 
@@ -192,29 +191,41 @@ function swagger(ctx) {
 </html>`
 }
 
-export async function staticFile({ path, header }) {
+const publicFiles = new Map([
+  ['/robots.txt', 'text/plain; charset=UTF-8'],
+  ['/.well-known/apple-app-site-association', 'application/json'],
+  ['/apple-app-site-association', 'application/json'],
+  ['/favicon.ico', 'image/x-icon'],
+  ['/css/site.css', 'text/css; charset=UTF-8'],
+  ['/Toolbar.js', 'application/javascript; charset=UTF-8'],
+])
+
+export async function staticFile({ path, rawPath, header }) {
+  if (rawPath === path && publicFiles.has(path)) {
+    const data = await readFile(new URL('./static' + path, import.meta.url))
+    header('Content-Type', publicFiles.get(path))
+    header('Content-Length', data.length)
+    return data
+  }
   const mime = { '/swagger-ui/swagger-ui.css': 'text/css', '/swagger-ui/swagger-ui-bundle.js': 'application/javascript' }
   if (Object.hasOwn(mime, path)) {
     header('Content-Type', mime[path])
     return readFile(join(swaggerUi.getAbsoluteFSPath(), path.split('/').pop()))
   }
-  if (path === '/apple-app-site-association') return Buffer.alloc(0)
 }
 
 const required = ['version', 'meta', 'verse', 'meta_code', 'verse_code', 'tags', 'property', 'verse_property', 'verse_tags']
 async function systemTest({ db, env }) {
   const tables = await db.query('SHOW TABLES')
   const names = new Set(tables.map(row => Object.values(row)[0]))
-  const path = env.YII_LOG_DIRECTORY || join(process.cwd(),'runtime/logs')
+  const path = env.API_LOG_DIRECTORY || env.YII_LOG_DIRECTORY || join(process.cwd(),'runtime/logs')
   const exists = await access(path).then(()=>true,()=>false)
   const writable = exists && await access(path,constants.W_OK).then(()=>true,()=>false)
   const checks = {
     database_connection: { status: 'ok', message: '数据库连接正常', driver: 'mysql' },
     database_tables: {},
-    // PHP compatibility metadata is exported offline. The CLI preflight
-    // reports the actual Node runtime and heap limit.
-    php_config: phpProfile,
-    dependencies: {}, models: {},
+    runtime: { name: process.release.name, version: process.versions.node, heapLimitBytes: getHeapStatistics().heap_size_limit },
+    dependencies: {},
     log_directory: { path, exists, writable, status: writable ? 'ok' : 'error' },
     database_permissions: { status: 'ok', message: '数据库查询权限正常' }, data_statistics: {},
   }
@@ -225,17 +236,15 @@ async function systemTest({ db, env }) {
       checks.data_statistics[table + '_count'] = (await db.one('SELECT COUNT(*) n FROM ' + table)).n
     }
   }
-  for (const [name, helper] of Object.entries({ uuid_helper: randomUUID, yii_string_helper: String })) {
+  for (const [name, helper] of Object.entries({ randomUUID, syncMetaResources, syncVerseMetas })) {
     const exists = typeof helper === 'function'
-    checks.dependencies[name] = { class_exists: exists, status: exists ? 'ok' : 'missing' }
+    checks.dependencies[name] = { available: exists, status: exists ? 'ok' : 'missing' }
   }
-  for (const [model,exists] of Object.entries(modelClasses)) {
-    checks.models[model] = { status: exists ? 'ok' : 'missing', exists }
-  }
-  const passed = required.every(name => names.has(name)) && Object.values(modelClasses).every(Boolean)
+  const passed = writable && required.every(name => names.has(name)) &&
+    Object.values(checks.dependencies).every(check => check.available)
   return {
     status: passed ? 'ok' : 'error', message: passed ? '所有检查通过' : '部分检查失败，请查看详情',
-    timestamp: localDate(now()), environment: env.YII_ENV || 'prod', debug: enabled(env.YII_DEBUG), checks,
+    timestamp: localDate(now()), environment: env.NODE_ENV || env.YII_ENV || 'production', debug: enabled(env.YII_DEBUG), checks,
   }
 }
 

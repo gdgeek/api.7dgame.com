@@ -1,2 +1,0 @@
-<?php
-// Unit test bootstrap

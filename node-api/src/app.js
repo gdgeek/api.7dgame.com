@@ -16,8 +16,9 @@ export const routes = { ...education, ...management, ...platform, ...identity, .
 function rejectControlPlane(ctx) {
   const { env, path, rawPath } = ctx
   const control = /^\/(?:index\.php\/)?v1\/task51\/stage-b(?:\/|$)/.test(path)
+  // Apply to streamed requests too, including failures before the handler.
+  if (control) ctx.header('Cache-Control','no-store, private, max-age=0')
   if (control && Number(ctx.req.headers['content-length']) > 16384) {
-    ctx.header('Cache-Control','no-store, private, max-age=0')
     ctx.status(413)
     return true
   }
@@ -36,6 +37,18 @@ function rejectControlPlane(ctx) {
 
 async function dispatch(ctx) {
   const { req, route } = ctx
+  // The retired admin virtual host must never fall through to API handlers,
+  // static assets, or a successful preflight.
+  const host = req.headers.host
+  if (req.headersDistinct.host?.length !== 1 || !/^(?:[\w.-]+|\[[\da-f:.]+\])(?::\d{1,5})?$/i.test(host)) {
+    ctx.status(400)
+    return { statusCode: 400 }
+  }
+  if (/^app(?:[.:]|$)/i.test(host)) {
+    ctx.header('Cache-Control','no-store')
+    ctx.status(410)
+    return { statusCode: 410 }
+  }
   if (rejectControlPlane(ctx)) return
   cors(ctx)
   if (req.method === 'OPTIONS' && req.headers['access-control-request-method']) {
@@ -86,6 +99,15 @@ export function application(services) {
   }
   return createServer(async (req, res) => {
     const ctx = context(req, res, services)
+    if (services.env.API_ACCESS_LOG === '1') {
+      // Only route IDs from the fixed contract. Raw URLs, credentials, request
+      // bodies and addresses never enter the access log.
+      const start = performance.now()
+      res.once('finish', () => console.log(JSON.stringify({
+        method: req.method, route: ctx.route ?? null, status: res.statusCode,
+        durationMs: Math.round(performance.now() - start),
+      })))
+    }
     try {
       respond(ctx, await dispatch(ctx))
     } catch (err) {

@@ -1,129 +1,54 @@
-# Dockerfile-app
-
-# Use PHP 8.5 with Apache for the base image
-FROM php:8.5-apache AS yii
-
-# Enable the Rewrite Apache mod
-RUN cd /etc/apache2/mods-enabled && \
-    ln -s ../mods-available/rewrite.load && \
-    ln -s ../mods-available/headers.load 
-
-# Install required PHP extensions and tools
-# -- GD, Composer, unzip
-RUN apt-get update && apt-get install -y \
-    libfreetype6-dev \
-    libjpeg62-turbo-dev \
-    libpng-dev \
-    libzip-dev \
-    git \
-    unzip \
-    && docker-php-ext-configure gd --with-freetype --with-jpeg \
-    && docker-php-ext-install -j$(nproc) gd
-
-RUN docker-php-ext-install -j$(nproc) mysqli pdo pdo_mysql zip
-
-# Enable OPcache + JIT configuration (opcache is built-in for PHP 8.5)
-COPY ./docker/php-jit.ini $PHP_INI_DIR/conf.d/opcache-jit.ini
-COPY ./docker/task51-security.ini $PHP_INI_DIR/conf.d/zz-task51-security.ini
-
-# Install Composer
-COPY --from=composer:latest /usr/bin/composer /usr/bin/composer
-
-RUN mv "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
-
-WORKDIR /var/www/html/advanced
-
-# Copy composer files first for caching
-COPY ./advanced/composer.json ./advanced/composer.lock ./
-
-# Install Composer dependencies (this layer will be cached if composer files don't change)
-RUN composer install --no-dev --optimize-autoloader --no-interaction --no-scripts
-
-# Copy the rest of the application
-COPY ./advanced/ /var/www/html/advanced/
-
-# Run post-install scripts
-RUN composer run-script post-install-cmd --no-interaction || true
-
-# Create necessary directories and set permissions
-RUN mkdir -p /var/www/html/advanced/backend/runtime \
-    /var/www/html/advanced/backend/web/assets \
-    /var/www/html/advanced/console/runtime \
-    /var/www/html/advanced/api/runtime \
-    /var/www/html/advanced/api/web/assets \
-    && chmod -R 777 /var/www/html/advanced/backend/runtime \
-    && chmod -R 777 /var/www/html/advanced/backend/web/assets \
-    && chmod -R 777 /var/www/html/advanced/console/runtime \
-    && chmod -R 777 /var/www/html/advanced/api/runtime \
-    && chmod -R 777 /var/www/html/advanced/api/web/assets
-
-COPY files/api/config/main-local.php /var/www/html/advanced/api/config/
-COPY files/api/config/params-local.php /var/www/html/advanced/api/config/
-COPY files/api/config/main.php /var/www/html/advanced/api/config/
-COPY files/api/config/params.php /var/www/html/advanced/api/config/
-COPY files/api/config/bootstrap.php /var/www/html/advanced/api/config/
-
-COPY files/api/web/index.php /var/www/html/advanced/api/web/
-COPY files/api/web/robots.txt /var/www/html/advanced/api/web/
-
-COPY files/common/config/main-local.php /var/www/html/advanced/common/config/
-COPY files/common/config/params-local.php /var/www/html/advanced/common/config/
-COPY files/common/config/main.php /var/www/html/advanced/common/config/
-COPY files/common/config/params.php /var/www/html/advanced/common/config/
-COPY files/common/config/bootstrap.php /var/www/html/advanced/common/config/
-
-COPY files/console/config/main-local.php /var/www/html/advanced/console/config/
-COPY files/console/config/params-local.php /var/www/html/advanced/console/config/
-COPY files/console/config/main.php /var/www/html/advanced/console/config/
-COPY files/console/config/params.php /var/www/html/advanced/console/config/
-COPY files/console/config/bootstrap.php /var/www/html/advanced/console/config/
-
-
-COPY files/backend/config/main-local.php /var/www/html/advanced/backend/config/
-COPY files/backend/config/params-local.php /var/www/html/advanced/backend/config/
-COPY files/backend/config/main.php /var/www/html/advanced/backend/config/
-COPY files/backend/config/params.php /var/www/html/advanced/backend/config/
-COPY files/backend/config/bootstrap.php /var/www/html/advanced/backend/config/
-
-COPY files/backend/web/index.php /var/www/html/advanced/backend/web/
-COPY files/backend/web/robots.txt /var/www/html/advanced/backend/web/
-# RUN chmod -R 755 /var/www/html/advanced/yii
-
-# Copy HTTP server config
-COPY ./docker/000-default.conf /etc/apache2/sites-available/
-
-# Only refs/heads/develop requests this target. Keep npm and its cache
-# outside the release image, and install only the API runtime dependencies.
 FROM node:24-bookworm-slim AS node-build
 WORKDIR /opt/xrugc-api
 COPY node-api/package.json node-api/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY node-api/src/ ./src/
+COPY node-api/db/ ./db/
 COPY node-api/test/ ./test/
 RUN --network=none XRUGC_PROVIDERS_LOOPBACK=1 npm test
 
-FROM yii AS develop-node
-COPY --from=node-build /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-build /opt/xrugc-api/package.json /opt/xrugc-api/
-COPY --from=node-build /opt/xrugc-api/node_modules/ /opt/xrugc-api/node_modules/
-COPY --from=node-build /opt/xrugc-api/src/ /opt/xrugc-api/src/
-COPY advanced/GIT_COMMIT advanced/BUILD_TIME /opt/xrugc-api/
-COPY docker/develop-node.mjs /opt/xrugc-api/
-COPY docker/develop-node-foreground /usr/local/bin/develop-node-foreground
-RUN set -eu; \
-    command -v setpriv; \
-    node --check /opt/xrugc-api/src/index.js; \
-    node --input-type=module -e "import '/opt/xrugc-api/src/app.js'"; \
-    test -s /opt/xrugc-api/GIT_COMMIT; \
-    test -s /opt/xrugc-api/BUILD_TIME; \
-    install -d -o www-data -g www-data -m 0750 /var/www/html/advanced/api/runtime/logs; \
-    a2enmod proxy_http; \
-    echo 'Define XRUGC_DEVELOP_NODE' > /etc/apache2/conf-enabled/xrugc-develop-node.conf; \
-    apache2ctl -t; \
-    mv /usr/local/bin/apache2-foreground /usr/local/bin/apache2-foreground-php; \
-    chmod 0755 /usr/local/bin/develop-node-foreground; \
-    ln -s develop-node-foreground /usr/local/bin/apache2-foreground
-HEALTHCHECK --interval=30s --timeout=12s --start-period=15s --retries=3 CMD ["setpriv","--reuid=www-data","--regid=www-data","--init-groups","--no-new-privs","node","/opt/xrugc-api/develop-node.mjs","health"]
+FROM node:24-bookworm-slim AS develop-node
+WORKDIR /opt/xrugc-api
+ENV NODE_ENV=production TZ=Asia/Shanghai HOST=0.0.0.0 PORT=80 API_ACCESS_LOG=1 \
+    LOCAL_STORAGE_ROOT=/var/www/html/advanced/storage
 
-# Default, main and publish stay on the original Apache/PHP image.
-FROM yii AS release
+COPY --from=node-build /opt/xrugc-api/package.json ./
+COPY --from=node-build /opt/xrugc-api/node_modules/ ./node_modules/
+COPY --from=node-build /opt/xrugc-api/src/ ./src/
+COPY --from=node-build /opt/xrugc-api/db/ ./db/
+COPY docker/develop-node.mjs ./
+COPY --chmod=0755 docker/legacy-health-setpriv /usr/local/bin/setpriv
+COPY --chmod=0755 docker/develop-node-foreground /usr/local/bin/develop-node-foreground
+
+# Keep the existing key, log and storage mount points. Older Watchtower
+# configurations may replay either or both of the old command names.
+RUN set -eu; \
+    install -d -o www-data -g www-data -m 0750 /var/www/.ssh \
+      /var/www/html/advanced/api/runtime/logs /var/www/html/advanced/storage; \
+    ln -s develop-node-foreground /usr/local/bin/docker-php-entrypoint; \
+    ln -s develop-node-foreground /usr/local/bin/apache2-foreground; \
+    test -x /usr/bin/setpriv; test -x /usr/local/bin/node; \
+    test -s src/console/task51.sql; \
+    test -s db/baseline.sql; \
+    node --check src/index.js; \
+    node --input-type=module -e "import './src/app.js'"
+
+# Local source builds without Git metadata are visibly unversioned.
+ARG GIT_COMMIT=0000000000000000000000000000000000000000
+ARG BUILD_TIME=local
+LABEL org.opencontainers.image.revision=$GIT_COMMIT
+RUN set -eu; \
+    printf '%s\n' "$GIT_COMMIT" > GIT_COMMIT; \
+    printf '%s\n' "$BUILD_TIME" > BUILD_TIME; \
+    ln -s /opt/xrugc-api/GIT_COMMIT /var/www/html/advanced/GIT_COMMIT; \
+    ln -s /opt/xrugc-api/BUILD_TIME /var/www/html/advanced/BUILD_TIME
+
+USER 33:33
+RUN --network=none node ./develop-node.mjs check
+EXPOSE 80
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["develop-node-foreground"]
+CMD ["start"]
+HEALTHCHECK --interval=30s --timeout=12s --start-period=15s --retries=3 CMD ["node","/opt/xrugc-api/develop-node.mjs","health"]
+
+FROM develop-node AS release

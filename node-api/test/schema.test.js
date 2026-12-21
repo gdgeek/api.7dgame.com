@@ -1,0 +1,127 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { setTimeout as wait } from 'node:timers/promises'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { connect } from '../src/database.js'
+import { can } from '../src/identity/rbac.js'
+import { runConsole } from '../src/console/index.js'
+import { databasePlan } from '../src/console/schema.js'
+
+test('bundled SQL only creates ordered main-database tables and seeds RBAC definitions', async () => {
+  const plan = await databasePlan()
+  const names = new Set()
+  for (const item of plan) {
+    assert.match(item.version, /^node:\d{3}-[a-z-]+:[a-f0-9]{64}$/)
+    for (const sql of item.ddl) {
+      const name = /^CREATE TABLE `(\w+)`/.exec(sql)[1]
+      assert.ok(!names.has(name))
+      assert.doesNotMatch(sql, /\b(DROP|TRUNCATE|INSERT|ALTER|USE|DATABASE)\b|AUTO_INCREMENT=|\/\*!/i)
+      names.add(name)
+      for (const [, parent] of sql.matchAll(/REFERENCES `(\w+)`/g)) assert.ok(names.has(parent), parent)
+    }
+    for (const seed of item.seeds) {
+      assert.match(seed, /^INSERT INTO `auth_(rule|item|item_child)` /)
+      assert.doesNotMatch(seed, /auth_assignment|password_hash|@[^\s']+\.[a-z]+[\s']/i)
+    }
+  }
+  for (const name of ['user','organization','user_organization','device_sn','resource_subtitle','migration','domain']) assert.ok(names.has(name))
+  assert.ok(!names.has('plugins'))
+})
+
+test('db commands fail closed without an explicit target and matching write confirmation', async () => {
+  for (const [env, args] of [
+    [{}, ['db/init']], [{ MYSQL_DB:'mysql' }, ['db/init','--confirm=mysql']],
+    [{ MYSQL_DB:'target' }, ['db/init']], [{ MYSQL_DB:'target' }, ['db/upgrade','--confirm=other']],
+    [{ MYSQL_DB:'target' }, ['db/init','--confirm=target','--force']],
+    [{ MYSQL_DB:'target' }, ['db/verify','--apply']],
+  ]) await assert.rejects(runConsole({ env }, args), /MYSQL_DB|arguments/)
+})
+
+test('status reads only, and unmanaged, changed or partial history never receives DDL', async () => {
+  const env = { MYSQL_DB:'fixture' }
+  for (const [version, status] of [[null,'unmanaged'], ['node:000-baseline:wrong','diverged']]) {
+    const seen = []
+    const db = {
+      one: async () => ({ name:'fixture' }),
+      async query(sql) {
+        seen.push(sql)
+        return sql.includes('information_schema') ? [{ TABLE_NAME:'migration', ENGINE:'InnoDB' }] :
+          version ? [{ version, apply_time:1 }] : []
+      },
+    }
+    assert.equal(JSON.parse(await runConsole({ db, env }, ['db/status'])).status, status)
+    for (const action of ['init','upgrade']) {
+      await assert.rejects(runConsole({ db, env }, ['db/'+action,'--confirm=fixture']), /empty database|unmanaged|diverged/)
+    }
+    assert.ok(seen.every(sql => sql.startsWith('SELECT ')))
+  }
+})
+
+// Opt in only. Never connect to caller-supplied database settings. The random
+// credentials are passed to Docker by environment, not through process arguments.
+test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist migrations', {
+  skip: process.env.XRUGC_SCHEMA_DOCKER_TEST !== '1', timeout:120000,
+}, async t => {
+  const directory = mkdtempSync(join(tmpdir(),'xrugc-node-schema-'))
+  t.after(() => rmSync(directory, { recursive:true, force:true }))
+  const env = { MYSQL_HOST:'127.0.0.1', MYSQL_DB:'schema_fixture', MYSQL_USERNAME:'fixture',
+    MYSQL_PASSWORD:randomBytes(24).toString('hex'), MYSQL_SERVER_PUBLIC_KEY:join(directory,'public.pem') }
+  const docker = (...args) => execFileSync('docker', args, { encoding:'utf8', timeout:30000, stdio:['ignore','pipe','pipe'],
+    env:{ ...process.env, MYSQL_PASSWORD:env.MYSQL_PASSWORD, MYSQL_DATABASE:env.MYSQL_DB, MYSQL_USER:env.MYSQL_USERNAME } }).trim()
+  // Only this disposable server runs without binlogging, so Task51's append-only
+  // triggers require no global privileges for the schema-scoped fixture user.
+  const id = docker('run','-d','--pull=never','--rm','-p','127.0.0.1::3306','-e','MYSQL_RANDOM_ROOT_PASSWORD=yes',
+    '-e','MYSQL_DATABASE','-e','MYSQL_USER','-e','MYSQL_PASSWORD','mysql:8.4','--skip-log-bin')
+  t.after(() => docker('rm','-f',id))
+  env.MYSQL_PORT = docker('port',id,'3306/tcp').split(':').at(-1)
+  for (let i=0; ;i++) {
+    try {
+      docker('exec',id,'mysqladmin','--protocol=tcp','ping')
+      writeFileSync(env.MYSQL_SERVER_PUBLIC_KEY, docker('exec',id,'cat','/var/lib/mysql/public_key.pem')+'\n')
+      break
+    } catch {
+      if (i>=70) throw new Error('Temporary MySQL failed to start.')
+      await wait(800)
+    }
+  }
+  const services = connect(env)
+  const { db } = services
+  const ctx = { db, env }
+  const run = (...args) => runConsole(ctx, args)
+  const confirm = '--confirm=' + env.MYSQL_DB
+  try {
+    assert.equal(JSON.parse(await run('db/status')).status,'empty')
+    assert.equal(JSON.parse(await run('db/init',confirm)).installed,2)
+    assert.equal(JSON.parse(await run('db/verify')).verified,true)
+    for (const table of ['user','auth_assignment','user_info']) assert.equal((await db.one('SELECT COUNT(*) n FROM '+table)).n,0)
+    await assert.rejects(run('db/init',confirm),/empty database/)
+    assert.equal(JSON.parse(await run('db/upgrade',confirm)).installed,0)
+    await db.query("INSERT INTO user (id,username) VALUES (1,'fixture_one'),(2,'fixture_two')")
+    await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('user','1'),('admin','2')")
+    assert.equal(await can({ db,user:{ id:1 } },'user-management.list-users'),false)
+    assert.equal(await can({ db,user:{ id:2 } },'user-management.list-users'),true)
+    assert.equal(await can({ db,user:{ id:1 } },'/v1/verse/create'),true)
+    assert.equal(await can({ db,user:{ id:1 } },'/v1/plugin-user/change-role'),false)
+    assert.equal(await can({ db,user:{ id:2 } },'/v1/plugin-user/change-role'),true)
+    assert.match(await run('web-mcp-p2-migrate/verify'),/=READY/)
+    assert.match(await run('task51-migrate/plan'),/EXACT_ONE/)
+    assert.match(await run('task51-migrate/up','1'),/APPLIED_EXACT_ONE/)
+    assert.match(await run('task51-migrate/plan'),/ALREADY_APPLIED/)
+    // Reconstruct the previous version in this disposable, isolated schema.
+    await db.query("DELETE FROM migration WHERE version LIKE 'node:001-%'")
+    await assert.rejects(run('db/upgrade',confirm),{ code:'ER_TABLE_EXISTS_ERROR' })
+    await db.query('DROP TABLE resource_subtitle')
+    assert.equal(JSON.parse(await run('db/status')).status,'pending')
+    assert.equal(JSON.parse(await run('db/upgrade',confirm)).installed,1)
+    assert.equal((await db.one('SELECT COUNT(*) n FROM user')).n,2)
+    await db.query('ALTER TABLE user DROP INDEX username')
+    await assert.rejects(run('db/verify'),/unique key user.username/)
+    await db.query('ALTER TABLE user ADD UNIQUE INDEX username (username)')
+    await db.query('ALTER TABLE snapshot DROP COLUMN space')
+    await assert.rejects(run('db/verify'),/snapshot.space/)
+  } finally { await services.close() }
+})

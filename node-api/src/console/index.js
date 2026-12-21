@@ -6,10 +6,12 @@ import { deliver, mailBody, validEmail } from '../identity/mail.js'
 import { randomKey } from '../identity/common.js'
 import { retained } from '../scenes/publication.js'
 import { webMigration } from './webmcp.js'
+import { schemaCommand } from './schema.js'
 import { taskMigration } from './task51.js'
 
 const mailActions = ['simple', 'verification-code', 'password-reset', 'email-verify']
 const commands = [
+  'db/status | db/verify | db/init --confirm=<database> | db/upgrade --confirm=<database>',
   'web-mcp-publication-retention/plan [after=0] [limit=100]',
   'web-mcp-p1-migrate/plan|up [1]', 'web-mcp-p2-migrate/plan|up|verify [1]',
   'web-mcp-authoring-migrate/plan|up [1]', 'task51-migrate/plan|up [1]',
@@ -63,6 +65,7 @@ async function testEmail(ctx, action, recipient) {
 
 export async function runConsole(ctx, [command, ...args]) {
   if (!command || ['help', '--help', 'email-test', 'email-test/index'].includes(command)) return commands.join('\n')
+  if (command.startsWith('db/')) return schemaCommand(ctx, command, args)
   if (command === 'web-mcp-publication-retention/plan' && args.length <= 2) {
     return JSON.stringify(await retentionPlan(ctx, ...args), null, 4)
   }

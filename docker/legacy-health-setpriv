@@ -1,0 +1,13 @@
+#!/bin/sh
+# A retained Docker health check can still ask for the UID and groups that
+# this image already runs with. An unprivileged process cannot call initgroups.
+# Never relax no-new-privs or change the behavior of any other invocation.
+set -eu
+if [ "$#" = 7 ] &&
+   [ "$1" = --reuid=www-data ] && [ "$2" = --regid=www-data ] &&
+   [ "$3" = --init-groups ] && [ "$4" = --no-new-privs ] &&
+   [ "$5" = node ] && [ "$6" = /opt/xrugc-api/develop-node.mjs ] && [ "$7" = health ] &&
+   [ "$(id -u)" = 33 ] && [ "$(id -g)" = 33 ] && [ "$(id -G)" = 33 ]; then
+    exec /usr/bin/setpriv --no-new-privs /usr/local/bin/node /opt/xrugc-api/develop-node.mjs health
+fi
+exec /usr/bin/setpriv "$@"

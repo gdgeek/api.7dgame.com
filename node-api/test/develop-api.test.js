@@ -3,13 +3,13 @@ import assert from 'node:assert/strict'
 import { context } from '../src/http.js'
 import { resource, withSubtitleAvailability } from '../src/assets/models.js'
 
-test('only loopback Apache may relay a single peer IP when explicitly configured', () => {
+test('socket peer is authoritative even on loopback with stale proxy settings', () => {
   const request = (remoteAddress, address, mode='1') => context({
     socket:{ remoteAddress }, method:'GET', url:'/health',
     headers:{ host:'localhost', 'x-api-remote-addr':address, 'x-forwarded-for':'192.0.2.90' },
   }, {}, { env:{API_APACHE_PROXY:mode} }).ip
-  assert.equal(request('127.0.0.1','192.0.2.1'), '192.0.2.1')
-  assert.equal(request('::ffff:127.0.0.1','2001:db8::3'), '2001:db8::3')
+  assert.equal(request('127.0.0.1','192.0.2.1'), '127.0.0.1')
+  assert.equal(request('::ffff:127.0.0.1','2001:db8::3'), '127.0.0.1')
   assert.equal(request('127.0.0.1','192.0.2.1','0'), '127.0.0.1')
   assert.equal(request('127.0.0.1','192.0.2.1, 192.0.2.2'), '127.0.0.1')
   assert.equal(request('192.0.2.2','192.0.2.1'), '192.0.2.2')

@@ -1,16 +1,12 @@
-# 开发主 API
+# Node.js 主 API
 
-只有 develop 的 CI 选用 docker/Release 的 develop-node 阶段。Apache 将原主 API 虚拟主机的请求转交容器内的 Node.js 24 进程。原管理站、robots.txt、Yii2 迁移命令和数据库保持原状。未设置到其他分支的自动切换。启动不会执行迁移或修改角色。
+使用 Node.js 24，通过 docker/Release 构建镜像。入口为 docker/develop-node.mjs，服务直接接收 HTTP 请求，连接对端地址来自实际套接字。旧代理头不会覆盖客户端地址。静态内容按白名单读取。密钥、存储和日志目录沿用现有挂载位置。
 
-服务沿用现有 MySQL、Redis、JWT 文件挂载及 Identity 设置。入口在 docker/develop-node.mjs，Apache 覆盖代理对端地址，只有通过容器回环地址的请求才可读取该头。进程故障时容器退出，不会自动改用另一套授权逻辑。运行中的服务通过 /health 返回构建提交，容器健康探针还以 www-data 读取文件权限。切换前请核对 Identity、登录码协议、Redis 库号、角色及 SN 策略来源。不要在镜像中放入密钥。
-
-## 本地自检
-
-在本目录执行 npm ci --ignore-scripts 后，npm test 运行离线自检。CI 构建阶段启用 XRUGC_PROVIDERS_LOOPBACK=1，外部依赖只连接回环模拟服务。运行 npm run preflight 需要目标环境的配置，仅做只读检查。完整的同库 HTTP 对照工具位于平台仓库 backend/server-nodejs。基准应使用实际部署的 PHP 提交。
+运行时从环境读取 MySQL、Redis、JWT 与 Identity 设置。健康接口返回实际构建提交和运行时。检查部署时请核对登录码协议、Redis 库号、角色及 SN 策略。运行 npm run preflight 只执行只读检查。安装、测试和数据库命令见[主说明](../README.md)和[数据库文档](DATABASE.md)。
 
 ## 共享用户表的分阶段切换
 
-`IDENTITY_SHARED_WRITE_PHASE` 未设置或为 `off` 时沿用原流程。相同阶段需要同步配置两台主 API、Identity 和保留的 PHP 管理站。
+`IDENTITY_SHARED_WRITE_PHASE` 未设置或为 `off` 时沿用原流程。相同阶段需要同步配置两台主 API 和 Identity。
 
 | 阶段 | 由 Identity 处理的主 API 请求 |
 | --- | --- |
@@ -25,7 +21,7 @@
 
 共享写入和原生账号流程采用 `IDENTITY_SHARED_WRITE_TIMEOUT_MS`，默认 60000 毫秒。超时或服务异常不会触发本地重写。客户端应为一次操作保留同一个 `Idempotency-Key`。遇到 `SESSION_REVOCATION_PENDING` 时先恢复回调，再用相同内容和键补办撤销。收到 `ALREADY_APPLIED` 后刷新数据核对。邀请列表与记录仍读取原 SQL 和 Redis，公开邀请注册保持关闭。
 
-回退前先暂停相关写入，核对未完成的操作和会话撤销，再同步回退两节点、管理站和 Identity 的阶段开关与对应版本。已提交的数据不会随开关回退。关闭停用校验前应确认旧入口能拦截已停用账号。
+回退前先暂停相关写入，核对未完成的操作和会话撤销，再同步回退两节点和 Identity 的阶段开关与对应版本。已提交的数据不会随开关回退。关闭停用校验前应确认旧入口能拦截已停用账号。
 
 ## 验收与回退
 

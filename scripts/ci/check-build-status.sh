@@ -46,7 +46,7 @@ echo ""
 echo "📚 相关文档："
 echo "   - CI 构建状态: CI_BUILD_STATUS.md"
 echo "   - CI 监控指南: docs/docker/CI_MONITORING_GUIDE.md"
-echo "   - Docker 修复: docs/docker/DOCKER_COMPOSER_FIX.md"
+echo "   - Docker 修复: docker/README.md"
 echo ""
 
 echo "======================================"

@@ -1,0 +1,51 @@
+# 主 API 的 MySQL 运维
+
+使用 Node.js 24 和 MySQL 8.4。在仓库的 `node-api` 目录或镜像工作目录执行命令。应用启动不建表、不升级、不改角色。初始化只面向已预建且为空的独立主库。插件库、Identity 的独立库与 A1 不属于这套基线。
+
+## 首次安装
+
+由数据库管理员先创建一个空的 utf8mb4 库。通过环境注入 `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DB`、`MYSQL_USERNAME`、`MYSQL_PASSWORD`。跨主机连接沿用主 API 的连接配置。需要固定 MySQL 服务端公钥时，将只读文件路径传给 `MYSQL_SERVER_PUBLIC_KEY`。不要在命令行传密码。安装用户须能查看目标库全部对象，并能在该库建表、建索引、建立外键和读写数据。运行时账号无需 DDL 权限。
+
+以下以专用的 `xrugc_ci` 空库为例。写命令的确认值必须与显式配置的库名以及实际选中的库名一致。
+
+```sh
+export MYSQL_DB=xrugc_ci
+node src/console/index.js db/status
+node src/console/index.js db/init --confirm=xrugc_ci
+node src/console/index.js db/verify
+```
+
+同名 npm 脚本为 `npm run db:status`、`npm run db:init -- --confirm=xrugc_ci`、`npm run db:verify` 和 `npm run db:upgrade -- --confirm=xrugc_ci`。CI 需要解析 JSON 时优先使用上面的 Node 命令。失败的进程返回非零退出码。
+
+- `db/baseline.sql` 以平台 `driver/db-schema.sql` 主库段为起点，按外键顺序建表。去掉旧自增水位、跨库语句和插件配置，补齐组织、用户组织关系、设备 SN 撤销保留、快照空间字段以及主 API 仍会读的空域名表。
+- `db/roles.sql` 从旧种子的授权关系中筛选仍在用的规则和路由，补齐用户管理、组织与 SN 权限，仅写入规则、角色及权限定义和继承关系。保留 Node 与 Identity 识别的对象规则类标识。仅 root 有全局路由通配，命名权限单独授予。不会创建用户、指定首个用户为管理员、写入任何账号授权、生成密码或导入历史迁移记录。首次管理员应经受控的账号开通与授权流程建立。
+- 建库命令调用原有 WebMCP 的 P1、P2 和 authoring 三项迁移，并应用 `db/001-resource-subtitle.sql`。当前完整初始化共 72 张表，不含 Task51。不要单独导入文件或再运行旧的 SQL dump。
+
+## 升级和异常处理
+
+`db/status` 和 `db/verify` 只读。状态仅描述安装记录，验收还应运行验证。验证检查当前版本、InnoDB 表、列名、唯一键、关键角色及继承、活动规则支持、WebMCP 专项结构与设备撤销外键。它不代替应用的 `npm run preflight` 和业务验收。
+
+| 状态 | 操作 |
+| --- | --- |
+| `empty` | 仅此状态可使用 `db/init`。再次初始化会拒绝执行。 |
+| `current` | 执行 `db/verify`。此状态下升级只复核，新增版本数为零。 |
+| `pending` | 核对待应用的 SQL，完成备份和副本演练，在维护窗口单进程运行 `node src/console/index.js db/upgrade --confirm=xrugc_ci`，随后运行 `db/verify`。 |
+| `unmanaged` | 库非空且没有 Node 版本记录。旧库继续用 `npm run preflight` 和专项检查，先在副本复核差异并单独评审迁移方案。禁止套用空库基线或伪造版本。 |
+| `diverged` | 版本顺序、时间戳或校验和有异常。停止升级，核对原发布包、历史和备份。 |
+
+MySQL 的 DDL 会独立提交。写命令只创建新表，不覆盖已有同名对象。中断后可能已部分落表。检查现场并从备份恢复，或在另一个空库重试。程序不自动清理、补写失败版本或回退数据。
+
+每步验证通过才会在 `migration` 中记录以 `node:` 开头的版本与 SQL 校验和。已发布 SQL 保持不变。当前通用升级只接受新增表，在 `src/console/schema.js` 的 `upgrades` 末尾按递增序号登记单独 SQL 文件，并同步调整镜像白名单与测试。改列、数据回填和角色策略变更需要专项评审。
+
+## 专项命令和本地复测
+
+```sh
+node src/console/index.js web-mcp-p1-migrate/plan
+node src/console/index.js web-mcp-p2-migrate/verify
+node src/console/index.js web-mcp-authoring-migrate/plan
+node src/console/index.js task51-migrate/plan --db=task51CoordinatorDb
+```
+
+Task51 保持独立。先核对连接指向预期的协调库及其 `migration` 表。只有确认计划精确包含一项、具备触发器所需权限后，才运行 `node src/console/index.js task51-migrate/up 1 --db=task51CoordinatorDb --interactive=0` 并再次检查计划。别名沿用旧命令参数，实际连接使用当前进程的 MySQL 环境。启用二进制日志时，普通单库用户创建触发器可能收到 MySQL 1419，请由数据库管理员处理。
+
+离线运行 `node --test test/schema.test.js`。本机已有官方 `mysql:8.4` 镜像时，可运行 `XRUGC_SCHEMA_DOCKER_TEST=1 node --test test/schema.test.js`。集成测试只使用自己创建的临时容器，随机凭据，端口只绑定回环地址，禁用镜像拉取，结束后删除容器。为验证 Task51 触发器，仅该临时实例关闭二进制日志。

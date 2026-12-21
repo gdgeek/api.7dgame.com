@@ -11,7 +11,11 @@
     "test": "node --test --test-concurrency=1 test/*.test.js",
     "start": "node src/index.js",
     "console": "node src/console/index.js",
-    "preflight": "node src/preflight.js"
+    "preflight": "node src/preflight.js",
+    "db:status": "node src/console/index.js db/status",
+    "db:verify": "node src/console/index.js db/verify",
+    "db:init": "node src/console/index.js db/init",
+    "db:upgrade": "node src/console/index.js db/upgrade"
   },
   "dependencies": {
     "adm-zip": "0.6.1",

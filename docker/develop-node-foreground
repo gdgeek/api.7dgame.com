@@ -1,27 +1,10 @@
-#!/bin/bash
-# Keep the original image entrypoint and command for Watchtower. Only the
-# HTTP command starts two workers. php ./yii and maintenance commands run as-is.
-set -euo pipefail
-node_pid=
-apache_pid=
-stop_workers() {
-    trap '' TERM INT QUIT WINCH
-    if [[ -n $apache_pid ]]; then kill -TERM "$apache_pid" 2>/dev/null || :; fi
-    if [[ -n $node_pid ]]; then kill -TERM "$node_pid" 2>/dev/null || :; fi
-    wait || :
-}
-trap stop_workers EXIT
-# The PHP Apache image sends SIGWINCH on docker stop.
-trap 'exit 0' TERM INT QUIT WINCH
-
-node_command=(setpriv --reuid=www-data --regid=www-data --init-groups --no-new-privs
-              node /opt/xrugc-api/develop-node.mjs)
-"${node_command[@]}" start &
-node_pid=$!
-"${node_command[@]}" ready
-apache2-foreground-php "$@" &
-apache_pid=$!
-
-# Loss of either service must fail the container. Never fall back to PHP.
-wait -n "$node_pid" "$apache_pid"
-exit 1
+#!/bin/sh
+set -eu
+case "${1:-start}" in
+    start|apache2-foreground|/usr/local/bin/apache2-foreground)
+        exec node /opt/xrugc-api/develop-node.mjs start
+        ;;
+    *)
+        exec "$@"
+        ;;
+esac

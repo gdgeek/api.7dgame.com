@@ -32,3 +32,6 @@ tmp/
 
 # Static Task51 DDL for the Node CLI (no application data)
 !node-api/src/console/task51.sql
+
+node_modules
+.idea/
