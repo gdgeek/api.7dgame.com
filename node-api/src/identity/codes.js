@@ -1,6 +1,7 @@
 import { isIP } from 'node:net'
 import { requireCredentials } from './auth.js'
 import { digest, enabled, localDate, now, randomKey, throttle } from './common.js'
+import { sharedWritePhase } from './provider.js'
 
 export function normalizeCode(raw) {
   const input = typeof raw === 'string' ? raw.trim() : ''
@@ -82,6 +83,19 @@ async function ready(ctx, settings) {
 }
 
 const unavailable = ctx => ctx.error(503, 'Login code storage is temporarily unavailable.')
+
+// One claim across B0/B1 and all sources. In particular, deleting only the
+// Redis record could expose the same code again through the dual-write DB.
+// Do not release a claim after an ambiguous upstream token issuance.
+const claimedKey = raw => 'auth:login-code:claimed:v1:' + digest(raw)
+export async function claimCode(ctx, raw, record) {
+  if (sharedWritePhase(ctx.env) === 'off') return true
+  try {
+    return await ctx.redis.set(claimedKey(raw), '1', 'EX', 300, 'NX') === 'OK' && record.expires_at > now()
+  } catch {
+    unavailable(ctx)
+  }
+}
 
 export async function resolveCode(ctx, raw, userId) {
   if (!raw) return null
@@ -177,6 +191,13 @@ async function status(ctx) {
   const row = await resolveCode(ctx, key, ctx.user.id)
   const base = { success: true, message: 'user-linked-status' }
   if (!row || row.user_id !== +ctx.user.id) return { ...base, active: false, reason: 'not_found' }
+  if (sharedWritePhase(ctx.env) !== 'off') {
+    try {
+      if (await ctx.redis.exists(claimedKey(key))) return { ...base, active: false, reason: 'not_found' }
+    } catch {
+      unavailable(ctx)
+    }
+  }
   return { ...base, active: !!row.expires_in, reason: row.expires_in ? 'active' : 'expired',
     expires_at: row.expires_at, expires_in: row.expires_in }
 }

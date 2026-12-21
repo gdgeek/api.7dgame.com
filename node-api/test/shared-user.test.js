@@ -1,0 +1,339 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { decodeJwt } from 'jose'
+import { routes } from '../src/app.js'
+import { authorize, guard } from '../src/access.js'
+import { cors, error, match } from '../src/http.js'
+import { accessToken, authenticate } from '../src/identity/auth.js'
+import { digest, now } from '../src/identity/common.js'
+import { sharedWrite, sharedWriteConfigErrors } from '../src/identity/provider.js'
+
+function fixture(t, phase = 'accounts') {
+  const requests = []
+  const response = { status: 200, data: { success: true } }
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({ url, method: options.method, headers: new Headers(options.headers),
+      body: options.body && JSON.parse(options.body), redirect: options.redirect })
+    return Response.json(response.data, { status: response.status })
+  })
+  const ctx = {
+    env: {
+      IDENTITY_SHARED_WRITE_PHASE: phase, IDENTITY_AUTH_BASE_URL: 'https://identity.example.test/',
+      IDENTITY_IAM_INTERNAL_API_TOKEN: 'iam-fixture', IDENTITY_INTERNAL_API_TOKEN: 'not-iam',
+      IDENTITY_ACCOUNT_LIFECYCLE_FALLBACK: '1', IDENTITY_IAM_AUTHZ_FALLBACK_ENABLED: '1',
+    },
+    req: { method: 'POST', url: '/v1/user/update', headers: {
+      host: '127.0.0.1:8081', authorization: 'Bearer original',
+      'x-identity-internal-token': 'untrusted', 'x-identity-lifecycle-proxy': '1',
+      'x-identity-iam-role-write-proxy': '1', 'idempotency-key': 'operation-001',
+    } },
+    user: { id: 7, roles: ['admin'] }, body: {}, params: {}, query: {},
+    db: { transaction: t.mock.fn(() => assert.fail('Local write attempted')) },
+    authorize: async () => true, can: async () => true,
+    error, header() {}, status(value) { this.responseStatus = value },
+  }
+  const call = (method, path, body = {}) => {
+    Object.assign(ctx, match(method, path), { body })
+    ctx.req.method = method
+    ctx.req.url = path
+    return routes[ctx.route](ctx)
+  }
+  return { ctx, call, requests, response, fetch }
+}
+
+async function tokens(t, ctx) {
+  const dir = await mkdtemp(join(tmpdir(), 'shared-user-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  ctx.env.JWT_KEY = join(dir, 'test.pem')
+  ctx.env.JWT_PUB_KEY = join(dir, 'test.pub')
+  await writeFile(ctx.env.JWT_KEY, pair.privateKey.export({ type: 'sec1', format: 'pem' }), { mode: 0o600 })
+  await writeFile(ctx.env.JWT_PUB_KEY, pair.publicKey.export({ type: 'spki', format: 'pem' }))
+  ctx.db.one = async () => ({ id: 7, status: 10 })
+  ctx.db.query = async () => []
+  ctx.redis = { eval: async () => [1, 1, now() + 60, 60] }
+  const token = await accessToken(ctx, ctx.user)
+  ctx.req.headers.authorization = 'Bearer ' + token
+  return token
+}
+
+test('shared ownership is explicit and configuration mistakes cannot silently enable a local writer', () => {
+  const ctx = { route: 'v1/plugin-user/update-user', env: {} }
+  assert.equal(sharedWrite(ctx), false)
+  assert.deepEqual(sharedWriteConfigErrors(ctx.env), [])
+  ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'typo'
+  assert.deepEqual(sharedWriteConfigErrors(ctx.env), ['IDENTITY_SHARED_WRITE_PHASE'])
+  ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'accounts'
+  assert.deepEqual(sharedWriteConfigErrors(ctx.env), ['IDENTITY_AUTH_BASE_URL', 'IDENTITY_IAM_INTERNAL_API_TOKEN'])
+  assert.equal(sharedWrite(ctx), true)
+  ctx.route = 'v1/plugin-user/change-role'
+  assert.equal(sharedWrite(ctx), false)
+  ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'access'
+  assert.equal(sharedWrite(ctx), true)
+  ctx.route = 'v1/user/info'
+  assert.equal(sharedWrite(ctx), false)
+  assert.equal(match('POST', '/v1/auth/touch'), undefined)
+  const headers = {}
+  cors({ route: 'v1/user/update', env: { CORS_ALLOWED_ORIGINS: 'https://web.example.test' },
+    req: { method: 'OPTIONS', headers: { origin: 'https://web.example.test',
+      'access-control-request-method': 'PUT', 'access-control-request-headers': 'Idempotency-Key, X-Identity-Internal-Token' } },
+    header: (key, value) => { headers[key] = value } })
+  assert.equal(headers['Access-Control-Allow-Headers'], 'Idempotency-Key')
+})
+
+test('write aliases preserve action, original body, URL params, subject, idempotency key and business status', async t => {
+  const { ctx, call, requests, response } = fixture(t)
+  const input = { id: 13, expected_roles: ['user'], expected_organization_ids: [3], action: 'v1/auth/touch' }
+  response.status = 409
+  response.data = { code: 4090, message: 'conflict' }
+  for (const [method, path, phase = 'accounts'] of [
+    ['PUT', 'user/update'], ['PATCH', 'user/13'], ['PUT', 'people/13'], ['DELETE', 'people/13'],
+    ...['create-user','batch-create-users','update-user','delete-user','create-invitation','delete-invitation']
+      .map(name => ['POST', 'plugin-user/' + name]),
+    ['PUT', 'people/auth', 'access'], ['POST', 'plugin-user/change-role', 'access'],
+    ...['organization','organization/create','organization/update','organization/bind-user','organization/unbind-user']
+      .map(name => ['POST', name, 'access']),
+  ]) {
+    ctx.env.IDENTITY_SHARED_WRITE_PHASE = phase
+    assert.deepEqual(await call(method, '/v1/' + path, input), response.data)
+    assert.equal(ctx.responseStatus, 409)
+    assert.equal(requests.length, 1)
+    const request = requests.pop()
+    assert.equal(request.method, 'POST')
+    assert.equal(request.url, 'https://identity.example.test/internal/shared-user/execute')
+    assert.equal(request.redirect, 'manual')
+    assert.deepEqual(request.body, { action: ctx.route, body: input, params: path.endsWith('/13') ? { id: '13' } : {} })
+    assert.equal(request.headers.get('authorization'), 'Bearer original')
+    assert.equal(request.headers.get('idempotency-key'), 'operation-001')
+    assert.equal(request.headers.get('x-identity-internal-token'), 'iam-fixture')
+    assert.equal(request.headers.get('x-identity-shared-phase'), phase)
+    assert.equal(request.headers.has('x-identity-lifecycle-proxy'), false)
+  }
+  response.status = 200
+  response.data = { data: { userInfo: { avatar: { id: 4, url: 'http://[ip]/file' } } } }
+  assert.equal((await call('PUT', '/v1/user/update')).data.userInfo.avatar.url, 'http://127.0.0.1/file')
+  assert.equal(ctx.db.transaction.mock.callCount(), 0)
+})
+
+test('no local retry after shared errors, redirect, malformed reply or outage', async t => {
+  const { ctx, call, fetch, response } = fixture(t)
+  const update = () => call('PUT', '/v1/user/update', { nickname: 'example' })
+  response.status = 503
+  response.data = { code: 'UNAVAILABLE' }
+  assert.deepEqual(await update(), response.data)
+  assert.equal(ctx.responseStatus, 503)
+  response.status = 307
+  await assert.rejects(update(), { status: 502 })
+  fetch.mock.mockImplementation(async () => new Response('invalid'))
+  await assert.rejects(update(), { status: 500 })
+  fetch.mock.mockImplementation(async () => { throw new Error('disconnected') })
+  await assert.rejects(update(), { status: 503 })
+  assert.equal(fetch.mock.callCount(), 4)
+  assert.equal(ctx.db.transaction.mock.callCount(), 0)
+})
+
+test('local route, named permission, device and campus scope checks precede delegation', async t => {
+  const { ctx, call, requests } = fixture(t, 'access')
+  ctx.env.ENABLE_LEGACY_PERSON_CREATE = '1'
+  await assert.rejects(call('POST', '/v1/people'), { status: 403 })
+  ctx.authorize = async () => false
+  assert.equal((await call('POST', '/v1/plugin-user/create-user')).code, 2003)
+  assert.equal((await call('POST', '/v1/organization/create')).code, 2003)
+  ctx.user.authContext = { auth_method: 'device_sn' }
+  await assert.rejects(call('POST', '/v1/plugin-user/update-user', { password: 'fixture' }), { status: 403 })
+  await assert.rejects(call('POST', '/v1/plugin-campus/users/password'), { status: 403 })
+  delete ctx.user.authContext
+  const campus = (id = 23) => call('POST', '/v1/plugin-campus/users/password',
+    { organization_id: 1, user_ids: [id], password: 'test-only' })
+  ctx.db.one = async sql => sql.includes('user_organization') ? null : { id: 1 }
+  assert.equal((await campus()).code, 2003)
+  ctx.db.one = async () => ({ id: 1 })
+  ctx.db.query = async sql => sql.includes('auth_assignment') ? [{ user_id: 23, name: 'user' }] : [{ id: 23 }]
+  assert.equal((await campus(25)).code, 2003)
+  assert.equal(requests.length, 0)
+  await campus()
+  assert.equal(requests[0].body.action, 'v1/plugin-campus/password')
+  assert.deepEqual(requests[0].body.body.user_ids, [23])
+  await tokens(t, ctx)
+  ctx.env.IDENTITY_IAM_AUTHZ_ROUTE_INTEGRATION_ENABLED = '1'
+  ctx.route = 'v1/plugin-user/create-user'
+  await assert.rejects(guard(ctx), { status: 403 })
+  assert.equal(requests.length, 1)
+})
+
+test('access read permission requires explicit approval by both services', async t => {
+  const { ctx, requests, response, fetch } = fixture(t, 'access')
+  for (const [action, permission] of [
+    ['v1/plugin-user/users', 'user-management.list-users'],
+    ['v1/plugin-user/users', 'user-management.view-user'],
+    ['v1/plugin-user/invitations', 'user-management.manage-invitations'],
+    ['v1/plugin-user/invitation-records', 'user-management.manage-invitations'],
+    ['v1/organization/list', 'organization.list'],
+  ]) {
+    ctx.route = action
+    response.data = { allowed: true }
+    ctx.can = async () => false
+    assert.equal(await authorize(ctx, permission), false)
+    assert.equal(requests.length, 0)
+    ctx.can = async () => true
+    assert.equal(await authorize(ctx, permission), true)
+    const request = requests.pop()
+    assert.equal(request.url, 'https://identity.example.test/internal/shared-user/authorize')
+    assert.deepEqual(request.body, { action, permission })
+    assert.equal(request.headers.get('authorization'), 'Bearer original')
+    assert.equal(request.headers.get('x-identity-internal-token'), 'iam-fixture')
+    for (const allowed of [false, 'true', undefined]) {
+      response.data = { allowed }
+      assert.equal(await authorize(ctx, permission), false)
+      requests.pop()
+    }
+  }
+  fetch.mock.mockImplementation(async () => { throw new Error('offline') })
+  await assert.rejects(authorize(ctx, 'organization.list'), { status: 503 })
+})
+
+test('shared invitations retain local reads and reject guest writes even with legacy proxy settings', async t => {
+  const { ctx, call, requests } = fixture(t)
+  delete ctx.req.headers['x-identity-lifecycle-proxy']
+  Object.assign(ctx.env, {
+    IDENTITY_ACCOUNT_LIFECYCLE_PROVIDER: 'identity', IDENTITY_ACCOUNT_LIFECYCLE_ENABLED: '1',
+    IDENTITY_ACCOUNT_INVITATION_ENABLED: '1', IDENTITY_ACCOUNT_LIFECYCLE_FALLBACK: '0',
+  })
+  ctx.redis = { scan: async () => ['0', []] }
+  ctx.db.query = async () => [{ id: 5 }]
+  for (const phase of ['accounts', 'access']) {
+    ctx.env.IDENTITY_SHARED_WRITE_PHASE = phase
+    assert.deepEqual(await call('GET', '/v1/plugin-user/invitations'), [])
+    assert.deepEqual(await call('GET', '/v1/plugin-user/invitation-records'), [{ id: 5 }])
+    for (const action of ['check-invitation', 'register-send-code', 'register']) {
+      await assert.rejects(call(action === 'check-invitation' ? 'GET' : 'POST', '/v1/plugin-user/' + action), { status: 403 })
+    }
+    assert.equal(requests.length, 0)
+    await call('POST', '/v1/plugin-user/create-invitation', { quota: 1 })
+    assert.equal(requests.pop().url, 'https://identity.example.test/internal/shared-user/execute')
+  }
+  ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'off'
+  await call('GET', '/v1/plugin-user/invitations')
+  assert.equal(requests.pop().url, 'https://identity.example.test/v1/plugin-user/invitations')
+})
+
+test('shared password, email and enabled WeChat registration reject proxy loops and never write locally', async t => {
+  const { ctx, call, response, requests } = fixture(t)
+  const register = '/v1/wechat/register'
+  ctx.env.ENABLE_WECHAT_LOGIN = '0'
+  assert.equal((await call('POST', register)).code, 'FEATURE_DISABLED')
+  Object.assign(ctx.env, { ENABLE_WECHAT_LOGIN: '1', WECHAT_APP_ID: 'fixture', WECHAT_TOKEN: 'fixture', WECHAT_SECRET: 'fixture' })
+  response.data = { code: 'ACCOUNT_LIFECYCLE_DISABLED' }
+  response.status = 404
+  ctx.env.IDENTITY_SHARED_WRITE_TIMEOUT_MS = '25000'
+  const timeout = t.mock.method(AbortSignal, 'timeout')
+  for (const path of ['/v1/password/change', '/v1/password/reset', '/v1/email/verify', '/v1/email/unbind', register]) {
+    ctx.req.headers['x-identity-lifecycle-proxy'] = '1'
+    await assert.rejects(call('POST', path), { status: 503 })
+    delete ctx.req.headers['x-identity-lifecycle-proxy']
+    assert.deepEqual(await call('POST', path), response.data)
+    assert.equal(ctx.responseStatus, 404)
+    assert.equal(requests.length, 1)
+    const request = requests.pop()
+    assert.equal(timeout.mock.calls.at(-1).arguments[0], 25000)
+    assert.equal(request.url, 'https://identity.example.test' + path)
+    assert.equal(request.headers.has('x-identity-internal-token'), false)
+  }
+  assert.equal(ctx.db.transaction.mock.callCount(), 0)
+})
+
+test('shared-mode JWT overrides apply only to newly signed tokens and only when configured', async t => {
+  const { ctx } = fixture(t)
+  ctx.env.JWT_AUDIENCE = 'legacy-audience'
+  const origin = 'http://' + ctx.req.headers.host
+  const claims = token => {
+    const { iss, aud } = decodeJwt(token)
+    return [iss, aud]
+  }
+  const first = await tokens(t, ctx)
+  assert.deepEqual(claims(first), [origin, 'legacy-audience'])
+  ctx.env.IDENTITY_SHARED_JWT_ISSUER = ' https://identity.example.test '
+  ctx.env.IDENTITY_SHARED_JWT_AUDIENCE = 'shared-audience'
+  for (const phase of ['accounts', 'access']) {
+    ctx.env.IDENTITY_SHARED_WRITE_PHASE = phase
+    assert.deepEqual(claims(await accessToken(ctx, ctx.user)), ['https://identity.example.test', 'shared-audience'])
+  }
+  ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'off'
+  assert.deepEqual(claims(await accessToken(ctx, ctx.user)), [origin, 'legacy-audience'])
+  assert.deepEqual(claims(first), [origin, 'legacy-audience'])
+})
+
+test('deactivation rejects login, token verification and provider rotation without affecting off mode', async t => {
+  const { ctx, call, response } = fixture(t)
+  const token = await tokens(t, ctx)
+  ctx.db.one = async () => ({ id: 7, status: 0 })
+  assert.equal(await authenticate(ctx), null)
+  const login = () => call('POST', '/v1/auth/login', { username: 'fixture', password: 'fixture' })
+  await assert.rejects(login(), { status: 401 })
+  ctx.env.AUTH_PROVIDER = 'identity'
+  response.data = { token: { accessToken: token, refreshToken: 'new' } }
+  await assert.rejects(login(), { status: 401 })
+  await assert.rejects(call('POST', '/v1/auth/refresh', { refreshToken: 'fixture' }), { status: 401 })
+  ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'off'
+  assert.equal((await authenticate(ctx)).id, 7)
+})
+
+test('idempotent Identity logout also revokes old Redis sessions in shared mode', async t => {
+  const { ctx, call, response, fetch } = fixture(t)
+  ctx.env.AUTH_PROVIDER = 'identity'
+  response.data = { success: true, revoked: true }
+  let revocations = 0
+  ctx.redis = { eval: async (_, count, key, hash) => {
+    if (key.startsWith('rate_limit:')) return [1, 1, now() + 60, 60]
+    if (key === 'refresh_token') return hash === digest('old') ? ['id','3','key',hash] : []
+    assert.equal(key, 'refresh_token:a:3')
+    assert.equal(hash, digest('old'))
+    return ++revocations
+  } }
+  const logout = refreshToken => call('POST', '/v1/auth/logout', { refreshToken })
+  assert.equal((await logout('old')).revoked, true)
+  assert.equal(revocations, 1)
+  ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'off'
+  await logout('old')
+  assert.equal(revocations, 1)
+  ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'accounts'
+  fetch.mock.mockImplementation(async () => { throw new Error('offline') })
+  await logout('old')
+  assert.equal(revocations, 2)
+  await assert.rejects(logout('identity'), { status: 503 })
+})
+
+test('legacy refresh touches only the verified account, then rechecks status before rotating Redis', async t => {
+  const { ctx, call, requests, response } = fixture(t)
+  await tokens(t, ctx)
+  let rotates = 0
+  ctx.redis.eval = async (_, count, key, id, hash) => {
+    if (key.startsWith('rate_limit:')) return [1, 1, now() + 60, 60]
+    if (id === digest('fixture')) return ['id','3','key',id,'user_id','7']
+    assert.equal(id, '3')
+    assert.equal(hash, digest('fixture'))
+    return ++rotates
+  }
+  const refresh = () => call('POST', '/v1/auth/refresh', { refreshToken: 'fixture', id: 99 })
+  response.status = 503
+  await assert.rejects(refresh(), { status: 503 })
+  assert.equal(rotates, 0)
+  response.status = 200
+  assert.ok((await refresh()).token.refreshToken)
+  assert.equal(rotates, 1)
+  for (const request of requests) {
+    assert.deepEqual(request.body, { action: 'v1/auth/touch', body: { id: 7 }, params: {} })
+    assert.equal(request.headers.has('authorization'), false)
+    assert.equal(request.headers.has('idempotency-key'), false)
+    assert.equal(request.headers.get('x-identity-internal-token'), 'iam-fixture')
+  }
+  let calls = 0
+  ctx.db.one = async () => ({ id: 7, status: calls++ ? 0 : 10 })
+  await assert.rejects(refresh(), { status: 401 })
+  assert.equal(rotates, 1)
+  assert.equal(ctx.db.transaction.mock.callCount(), 0)
+})

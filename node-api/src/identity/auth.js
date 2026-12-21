@@ -2,8 +2,8 @@ import { createPrivateKey, createPublicKey } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { jwtVerify, SignJWT } from 'jose'
 import { deviceAssignmentsAllowed, digest, ensureUserInfo, isId, localDate, now, randomKey, roleNames, throttle, verifyPassword } from './common.js'
-import { auditLogin, canFallback, providerAuth, useIdentity } from './provider.js'
-import { normalizeCode, resolveCode } from './codes.js'
+import { auditLogin, canFallback, providerAuth, sharedWritePhase, touchSharedUser, useIdentity } from './provider.js'
+import { claimCode, normalizeCode, resolveCode } from './codes.js'
 
 function deviceId(record) {
   if (record.auth_method === undefined && record.device_sn_id === undefined) return null
@@ -14,7 +14,7 @@ function deviceId(record) {
 async function findUser(ctx, id, sn, refresh) {
   if (!isId(id) || sn === false) return null
   const user = await ctx.db.one('SELECT * FROM user WHERE id=?', [+id])
-  if (!user) return null
+  if (!user || (sharedWritePhase(ctx.env) !== 'off' && +user.status !== 10)) return null
   user.roles = await roleNames(ctx.db, id)
   if (sn !== null) {
     const binding = await ctx.db.one(
@@ -28,6 +28,10 @@ async function findUser(ctx, id, sn, refresh) {
 
 export async function authenticate(ctx) {
   const token = /^Bearer\s+(\S+)$/i.exec(ctx.req.headers.authorization ?? '')?.[1]
+  return userFromToken(ctx, token)
+}
+
+async function userFromToken(ctx, token) {
   if (!token) return null
   let payload
   try {
@@ -51,9 +55,14 @@ export function requireCredentials(ctx) {
 export async function accessToken(ctx, user, session = randomKey(), issued = now()) {
   const key = createPrivateKey(await readFile(ctx.env.JWT_KEY || '/var/www/.ssh/jwt-key.pem'))
   const origin = (ctx.req.socket?.encrypted ? 'https://' : 'http://') + ctx.req.headers.host
+  // A legacy refresh can land on either API host. Use the canonical Identity
+  // claims only when explicitly configured for newly issued shared-mode JWTs.
+  const shared = sharedWritePhase(ctx.env) !== 'off'
+  const issuer = (shared && ctx.env.IDENTITY_SHARED_JWT_ISSUER?.trim()) || origin
+  const audience = (shared && ctx.env.IDENTITY_SHARED_JWT_AUDIENCE?.trim()) || ctx.env.JWT_AUDIENCE || origin
   return new SignJWT({ uid: +user.id, session_id: session, ...user.authContext })
     .setProtectedHeader({ typ: 'JWT', alg: 'ES256' })
-    .setIssuer(origin).setAudience(ctx.env.JWT_AUDIENCE || origin)
+    .setIssuer(issuer).setAudience(audience)
     .setJti(randomKey()).setSubject(String(user.id))
     .setIssuedAt(issued).setNotBefore(issued).setExpirationTime(issued + 10800)
     .sign(key)
@@ -82,8 +91,8 @@ export async function issue(ctx, user, { session = randomKey(), old, captureRequ
   // SessionService reauthorizes an SN session at issuance. A disablement
   // or role change can happen while the legacy refresh saves the user.
   const sn = deviceId(user.authContext ?? {})
-  if (sn !== null && !await findUser(ctx, user.id, sn, true)) {
-    ctx.error(401, 'Device SN authorization is unavailable or invalid.')
+  if ((sn !== null || sharedWritePhase(ctx.env) !== 'off') && !await findUser(ctx, user.id, sn, true)) {
+    ctx.error(401, sn !== null ? 'Device SN authorization is unavailable or invalid.' : 'Account is unavailable.')
   }
   const issued = now()
   const refreshToken = randomKey(48)
@@ -147,6 +156,7 @@ async function login(ctx) {
   if (typeof password !== 'string' || !password || password === '0') ctx.error(400, 'password is required')
   if (useIdentity(ctx)) return providerAuth(ctx, 'login', { username, password })
   const user = await ctx.db.one('SELECT * FROM user WHERE username=?', [username])
+  if (sharedWritePhase(ctx.env) !== 'off' && +user?.status !== 10) ctx.error(401, 'Invalid credentials.')
   if (!user) ctx.error(400, 'no user')
   if (!await verifyPassword(password, user.password_hash)) ctx.error(400, 'wrong password')
   const sessionId = randomKey()
@@ -157,15 +167,19 @@ async function login(ctx) {
 
 async function logout(ctx) {
   const refreshToken = typeof ctx.body.refreshToken === 'string' && ctx.body.refreshToken || null
+  let providerError
   if (useIdentity(ctx)) {
     try {
       const revoked = await providerAuth(ctx, 'logout', { refreshToken })
-      if (revoked !== null) return revoked
-    } catch {
-      // Also revoke legacy sessions during a provider outage.
+      // Identity logout is idempotent. Even a token stored only in legacy
+      // Redis gets a successful response without matching an Identity row.
+      if (revoked !== null && sharedWritePhase(ctx.env) === 'off') return revoked
+    } catch (err) {
+      if (sharedWritePhase(ctx.env) !== 'off') providerError = err
     }
   }
   const record = await lookup(ctx, refreshToken)
+  if (!record && providerError) throw providerError
   if (record && !record.revoked_at) {
     await ctx.redis.eval(`
       if redis.call('HGET',KEYS[1],'key') == ARGV[1] then redis.call('HSET',KEYS[1],'revoked_at',ARGV[2]) end
@@ -181,7 +195,7 @@ export async function issueUserToken(ctx, user) {
     try {
       token = await providerAuth(ctx, 'issue-user-token', { legacyUserId: +user.id })
     } catch (err) {
-      if (!canFallback(ctx)) throw err
+      if (!canFallback(ctx) || sharedWritePhase(ctx.env) !== 'off') throw err
     }
     if (token === null) ctx.error(401, 'Identity provider rejected device authorization.')
     if (token) return token
@@ -193,7 +207,7 @@ async function exchangeCode(ctx, code, failure) {
   const record = await resolveCode(ctx, code)
   if (record?.expires_in) {
     const user = await findUser(ctx, record.user_id, null, true)
-    if (user) return issueUserToken(ctx, user)
+    if (user && await claimCode(ctx, code, record)) return issueUserToken(ctx, user)
   }
   ctx.error(401, failure)
 }
@@ -201,6 +215,7 @@ async function exchangeCode(ctx, code, failure) {
 // Match User::save and afterSave on legacy refresh. Node reads profiles
 // directly and has no Yii FileCache to expire.
 async function saveOnRefresh(ctx, user) {
+  if (sharedWritePhase(ctx.env) !== 'off') return touchSharedUser(ctx, user.id)
   await ctx.db.transaction(async db => {
     const row = await db.one('SELECT username FROM user WHERE id=? FOR UPDATE', [user.id])
     if (!row?.username?.trim()) ctx.error(400, 'save error')
@@ -249,6 +264,8 @@ function auth(action, handler) {
     if (blocked) return blocked
     const result = await handler(ctx)
     if (result === null) ctx.error(401, 'Identity provider rejected device authorization.')
+    if (action !== 'logout' && useIdentity(ctx) && sharedWritePhase(ctx.env) !== 'off' &&
+        !await userFromToken(ctx, result.accessToken)) ctx.error(401, 'Account is unavailable.')
     return { success: true, message: action, [action === 'logout' ? 'revoked' : 'token']: result }
   }
 }

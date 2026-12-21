@@ -1,7 +1,7 @@
 import { randomBytes, randomInt } from 'node:crypto'
 import { hashPassword, isId, now, organizations, passwordErrors, randomKey, roleNames, secretMatches } from './identity/common.js'
 import { requireCredentials, revokeUserSessions } from './identity/auth.js'
-import { proxyLifecycle } from './identity/provider.js'
+import { forwardSharedWrite, proxyLifecycle, sharedWrite } from './identity/provider.js'
 import { deliver, mailBody, validEmail } from './identity/mail.js'
 
 const levels = new Map([['root', 4], ['admin', 3], ['manager', 2], ['user', 1]])
@@ -379,10 +379,12 @@ async function register(ctx) {
 
 function action(name, handler, permission = null, lifecycle = false) {
   return async ctx => {
-    if (name === 'change-role') roleEvidence(ctx)
+    const delegated = sharedWrite(ctx)
+    if (name === 'change-role' && !delegated) roleEvidence(ctx)
     if (name === 'update-user' && ['email', 'password'].some(k => Object.hasOwn(ctx.body, k))) requireCredentials(ctx)
     const required = typeof permission === 'function' ? permission(ctx) : permission
     if (required && !await ctx.authorize('user-management.' + required)) return fail(ctx, 403, 2003, '没有权限执行此操作')
+    if (delegated) return forwardSharedWrite(ctx)
     if (lifecycle) {
       const response = await proxyLifecycle(ctx, 'invitation', '/v1/plugin-user/' + name)
       if (response != null) return response

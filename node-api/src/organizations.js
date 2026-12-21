@@ -1,4 +1,5 @@
 import { now, isId } from './identity/common.js'
+import { forwardSharedWrite, sharedWrite } from './identity/provider.js'
 import { editable } from './scenes/models.js'
 
 const ok = data => ({ code: 0, message: 'ok', data })
@@ -19,6 +20,7 @@ async function organization(ctx, action) {
   }
   const invalid = errors => fail(422, 4220, '参数校验失败', { errors })
   if (!allowed) return fail(403, 2003, '没有权限执行此操作', ctx.probeEvidence && { iamAuthzProbeEvidence: ctx.probeEvidence })
+  if (sharedWrite(ctx)) return forwardSharedWrite(ctx)
   if (action === 'list') {
     const names = parse(query.names)
     return ok(await db.query('SELECT id,title,name FROM organization' + (names.length ? ' WHERE name IN (?)' : '') +

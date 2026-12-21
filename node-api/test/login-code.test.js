@@ -2,8 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { codeSettings } from '../src/identity/codes.js'
-import { digest } from '../src/identity/common.js'
+import { claimCode, codeSettings } from '../src/identity/codes.js'
+import { digest, now } from '../src/identity/common.js'
+import { routes } from '../src/identity/index.js'
+import { error } from '../src/http.js'
 import { health, loginCodeHealth } from '../src/platform.js'
 
 const redisOnly = { LOGIN_CODE_READ_MODE: 'redis', LOGIN_CODE_WRITE_MODE: 'redis' }
@@ -82,4 +84,64 @@ test('health fails closed on invalid Redis memory data, threshold breaches or ev
       : 'evicted_keys:' + evicted
     assert.equal((await loginCodeHealth(ctx)).error, expected)
   }
+})
+
+test('one shared QR claim covers every reader and writer mode without storing the raw code', async () => {
+  const marks = new Set()
+  const raw = 'fixture-login-code'
+  const expires = { expires_at: now() + 60 }
+  const ctx = { env: {}, error, redis: {
+    async set(key, ...options) {
+      assert.equal(key, 'auth:login-code:claimed:v1:' + digest(raw))
+      assert.deepEqual(options, ['1', 'EX', 300, 'NX'])
+      if (marks.has(key)) return null
+      marks.add(key)
+      return 'OK'
+    },
+  } }
+  assert.equal(await claimCode(ctx, raw, expires), true)
+  assert.equal(marks.size, 0)
+  const calls = ['database/database','database/dual','redis-first/dual','redis-first/redis','redis/redis']
+    .map((mode, index) => {
+      const [read, write] = mode.split('/')
+      const env = { IDENTITY_SHARED_WRITE_PHASE: index ? 'access' : 'accounts',
+        LOGIN_CODE_READ_MODE: read, LOGIN_CODE_WRITE_MODE: write }
+      return claimCode({ ...ctx, env }, raw, expires)
+    })
+  assert.equal((await Promise.all(calls)).filter(Boolean).length, 1)
+  marks.clear()
+  ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'accounts'
+  assert.equal(await claimCode(ctx, raw, { expires_at: now() - 1 }), false)
+  ctx.redis.set = async () => { throw new Error('Redis unavailable') }
+  await assert.rejects(claimCode(ctx, raw, expires), { status: 503 })
+})
+
+test('a rejected account cannot claim a QR code and uncertain Identity issuance cannot be replayed', async t => {
+  let claimed = false
+  let status = 0
+  const ctx = {
+    env: { IDENTITY_SHARED_WRITE_PHASE: 'access', AUTH_PROVIDER: 'identity', DEPLOYMENT_MODE: 'local',
+      LEGACY_RATE_LIMIT_STORAGE: 'yii-request', IDENTITY_AUTH_BASE_URL: 'https://identity.example.test',
+      IDENTITY_TOKEN_ISSUANCE_INTERNAL_API_TOKEN: 'fixture' },
+    db: { one: async sql => sql.includes('user_linked') ? { user_id: 14, issued: now() } : { id: 14, status },
+      query: async () => [] },
+    redis: { set: async () => {
+      if (claimed) return null
+      claimed = true
+      return 'OK'
+    }, exists: async () => Number(claimed) },
+    req: { headers: {} }, body: { refreshToken: 'web_fixture' }, query: { key: 'fixture' },
+    user: { id: 14 }, can: async () => true, header() {}, error,
+  }
+  const issue = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Timeout') })
+  const exchange = () => routes['v1/auth/refresh'](ctx)
+  await assert.rejects(exchange(), { status: 401 })
+  assert.equal(claimed, false)
+  status = 10
+  await assert.rejects(exchange(), { status: 503 })
+  assert.equal(claimed, true)
+  ctx.body.refreshToken = 'https://example.test/?web_fixture'
+  await assert.rejects(exchange(), { status: 401 })
+  assert.equal(issue.mock.callCount(), 1)
+  assert.equal((await routes['v1/tools/user-linked-status'](ctx)).active, false)
 })

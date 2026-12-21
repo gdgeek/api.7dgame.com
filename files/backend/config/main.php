@@ -11,6 +11,7 @@ return [
     'name'=>'AR创作平台',
     'basePath' => dirname(__DIR__),
     'controllerNamespace' => 'backend\controllers',
+    'on beforeAction' => [\common\components\security\SharedIdentityGuard::class, 'beforeAction'],
     'bootstrap' => ['log'],
     'aliases' => [
         '@bower' => '@vendor/bower-asset',
@@ -43,6 +44,7 @@ return [
         ],
         'user' => [
             'identityClass' => 'api\modules\v1\models\User',
+            'on beforeLogin' => [\common\components\security\SharedIdentityGuard::class, 'beforeLogin'],
             'enableAutoLogin' => true,
             'identityCookie' => ['name' => '_identity-backend', 'httpOnly' => true],
         ],
@@ -87,4 +89,3 @@ return [
         ],
         'params' => $params,
     ];
-    

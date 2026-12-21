@@ -1,4 +1,5 @@
 import { requireCredentials } from '../identity/auth.js'
+import { forwardSharedWrite, sharedWrite } from '../identity/provider.js'
 import { hashPassword, now, organizations, passwordErrors, roleNames } from '../identity/common.js'
 import { assignResource, campusUpload } from './campus-upload.js'
 import { importScene, parseZip, validatePackage } from './packages.js'
@@ -193,6 +194,9 @@ async function campus(ctx, action) {
   if (action === 'clear-content-preview') return ok({ ...await preview(ctx, targets), ...skips })
   if (action === 'clear-content' && ctx.body.confirm !== true) return reject(ctx, 422, '清空资源和场景必须传入 confirm=true')
   if (action === 'password' && !ctx.body.password) return reject(ctx, 422, 'password 不能为空')
+  // Keep the caller's original batch scope and IDs. Identity checks membership
+  // and roles again while it holds the account lock for each change.
+  if (action === 'password' && sharedWrite(ctx)) return forwardSharedWrite(ctx)
   let prepared
   if (action === 'import-scene-zip') {
     prepared = await parseZip(ctx)

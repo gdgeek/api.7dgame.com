@@ -1,6 +1,6 @@
 import { authenticate, can } from './identity/index.js'
 import { digest, enabled } from './identity/common.js'
-import { request, iamSecret } from './identity/provider.js'
+import { request, iamSecret, sharedWrite, sharedWritePhase } from './identity/provider.js'
 
 const open = new Set(['health/index', 'storage/file', 'swagger/index', 'swagger/json-schema', 'v1/domain/info',
   'v1/system/deployment', 'v1/phototype/by-type', 'v1/token/index',
@@ -12,6 +12,9 @@ const guardedByHandler = new Set(['v1/plugin/verify-token', 'v1/tools/user-linke
 const guestPlugin = ['check-invitation','register-send-code','register']
 const integrated = ['users','create-user','batch-create-users','update-user','delete-user','change-role',
   'invitations','create-invitation','delete-invitation','invitation-records']
+const sharedReads = new Set(['v1/plugin-user/users', 'v1/plugin-user/invitations',
+  'v1/plugin-user/invitation-records', 'v1/organization/list'])
+const sharedRead = ctx => sharedReads.has(ctx.route) && sharedWritePhase(ctx.env) === 'access'
 const probe = ({ req, query, route }) => route === 'v1/organization/list' && req.method === 'GET' &&
   req.headers.origin?.toLowerCase() === 'https://d.dev.xrugc.com' && Object.keys(query).length === 1 &&
   query.iamAuthzProbe === 'wp3-subject-binding-v1'
@@ -34,6 +37,15 @@ function evidence(user, { selection: s = {}, outcome: o, evidence: e, safety }) 
 export async function authorize(ctx, permission) {
   const { env, user, route } = ctx
   const local = await ctx.can(permission)
+  if (sharedRead(ctx)) {
+    const internal = iamSecret(env)
+    const authorization = ctx.req.headers.authorization
+    if (!local || !internal || !authorization) return false
+    const { status, data } = await request(ctx, '/internal/shared-user/authorize',
+      { action: route, permission }, { internal, authorization })
+    return status === 200 && data.allowed === true
+  }
+  if (sharedWrite(ctx)) return local // Identity repeats authorization in the write transaction.
   if (!enabled(env.IDENTITY_IAM_AUTHZ_ROUTE_INTEGRATION_ENABLED)) return local
   const plugin = route.startsWith('v1/plugin-user/')
   if (!plugin && !route.startsWith('v1/organization/')) return false
@@ -79,6 +91,10 @@ export async function guard(ctx) {
   if (guardedByHandler.has(route) || ['user','plugin-sn','plugin-campus','subtitle','tencent-cloud'].includes(controller) ||
       (controller === 'email' && action !== 'test')) return
   if (controller === 'verse' && ['update','add-tag','remove-tag'].includes(action) && ctx.user.roles.includes('root')) return
+  if (sharedRead(ctx) || sharedWrite(ctx)) {
+    if (!await ctx.can('/' + route)) ctx.error(403,'您没有执行此操作的权限。')
+    return
+  }
   if (probe(ctx)) {
     ctx.probeEvidence = 'v1;binding=missing'
     return

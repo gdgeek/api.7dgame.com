@@ -1,8 +1,8 @@
 import { error } from '../http.js'
-import { fileById } from '../assets/models.js'
+import { file, fileById } from '../assets/models.js'
 import { accessToken, revokeUserSessions } from './auth.js'
 import { enabled, ensureUserInfo, hashPassword, isId, localDate, now, organizations, passwordErrors, randomKey, roleNames, secretMatches } from './common.js'
-import { accountSecret, iamSecret, shadow } from './provider.js'
+import { accountSecret, forwardSharedWrite, iamSecret, shadow, sharedWrite, sharedWritePhase } from './provider.js'
 
 function parseInfo(value) {
   if (typeof value !== 'string') return value
@@ -72,6 +72,12 @@ async function verify(ctx) {
 }
 
 async function update(ctx) {
+  if (sharedWrite(ctx)) {
+    const response = await forwardSharedWrite(ctx)
+    const profile = response.data?.userInfo
+    if (profile?.avatar) profile.avatar = file(ctx, profile.avatar)
+    return response
+  }
   const { body, user } = ctx
   // Validate before starting a write. Keep form errors independent of
   // database details and of the values supplied by the caller.
@@ -148,7 +154,7 @@ export async function createAccount(db, username, passwordHash, wxOpenId = null)
 
 async function create(ctx) {
   // Even an administrator must not create accounts through a disabled API.
-  if (!enabled(ctx.env.ENABLE_LEGACY_PERSON_CREATE)) ctx.error(403, '旧版人员创建已停用')
+  if (sharedWritePhase(ctx.env) !== 'off' || !enabled(ctx.env.ENABLE_LEGACY_PERSON_CREATE)) ctx.error(403, '旧版人员创建已停用')
   const username = typeof ctx.body.username === 'string' ? ctx.body.username.trim() : ''
   if ([...username].length < 2 || [...username].length > 255) ctx.error(400, 'Invalid username.')
   if (await ctx.db.one('SELECT id FROM user WHERE username=?', [username])) ctx.error(400, 'This username has already been taken.')
@@ -226,6 +232,7 @@ async function assign(ctx, db, id) {
 
 function mutate(action) {
   return admin(async ctx => {
+    if (sharedWrite(ctx)) return forwardSharedWrite(ctx)
     const id = action === 'auth' ? ctx.body.id : ctx.params.id
     if (!isId(id)) ctx.error(400, '缺乏 id 数据')
     if (action === 'auth' && ctx.body.auth == null) ctx.error(400, '缺乏 auth 数据')

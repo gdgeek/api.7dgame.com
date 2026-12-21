@@ -9,6 +9,7 @@ import translations from './translations.json' with { type: 'json' }
 import schema from './openapi.json' with { type: 'json' }
 import { enabled, secretMatches, localDate, now } from './identity/common.js'
 import { wechatLoginEnabled } from './identity/wechat.js'
+import { sharedWritePhase } from './identity/provider.js'
 import { codeSettings, loginCodeClockError } from './identity/codes.js'
 import { syncMetaResources, syncVerseMetas } from './scenes/models.js'
 
@@ -89,7 +90,9 @@ export async function health(ctx) {
   const down = Object.values(checks).some(c => c.status === 'down')
   if (down) ctx.status(503)
   const timestamp = new Date(Date.now() + 28800000).toISOString().slice(0, 19) + '+08:00'
-  return { status: down ? 'unhealthy' : 'healthy', timestamp, checks, gitCommit: env.GIT_COMMIT, version: env.BUILD_TIME }
+  const phase = sharedWritePhase(env)
+  return { status: down ? 'unhealthy' : 'healthy', timestamp, checks, gitCommit: env.GIT_COMMIT, version: env.BUILD_TIME,
+    ...(phase === 'off' ? {} : { sharedWritePhase: phase }) }
 }
 
 // PHP parse_url preserves spelling, accepts protocol-relative URLs and

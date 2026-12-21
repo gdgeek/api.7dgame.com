@@ -6,22 +6,44 @@ export const canFallback = ctx => enabled(ctx.env.IDENTITY_AUTH_LEGACY_REFRESH_F
 export const iamSecret = env => env.IDENTITY_IAM_INTERNAL_API_TOKEN?.trim() || env.IDENTITY_INTERNAL_API_TOKEN?.trim()
 export const accountSecret = env => env.IDENTITY_ACCOUNT_INTERNAL_TOKEN || env.IDENTITY_INTERNAL_API_TOKEN
 
+export function sharedWritePhase(env) {
+  const phase = env?.IDENTITY_SHARED_WRITE_PHASE?.trim().toLowerCase() || 'off'
+  if (!['off', 'accounts', 'access'].includes(phase)) throw new Error('Invalid IDENTITY_SHARED_WRITE_PHASE.')
+  return phase
+}
+
+export function sharedWriteConfigErrors(env) {
+  try {
+    if (sharedWritePhase(env) === 'off') return []
+  } catch { return ['IDENTITY_SHARED_WRITE_PHASE'] }
+  const missing = []
+  if (!env.IDENTITY_AUTH_BASE_URL?.trim()) missing.push('IDENTITY_AUTH_BASE_URL')
+  if (!iamSecret(env)) missing.push('IDENTITY_IAM_INTERNAL_API_TOKEN')
+  return missing
+}
+
 function timeoutMs(value, fallback, min, max) {
   const input = String(value ?? '').trim()
   if (!/^[+-]?(?:0|[1-9]\d*)$/.test(input) || !Number.isSafeInteger(Number(input))) return fallback
   return Math.max(min, Math.min(max, Number(input)))
 }
 
-export async function request(ctx, path, payload, { method = 'POST', internal, authorization } = {}) {
+const sharedTimeout = env => timeoutMs(env.IDENTITY_SHARED_WRITE_TIMEOUT_MS, 60000, 100, 110000)
+
+export async function request(ctx, path, payload, { method = 'POST', internal, authorization, idempotencyKey, timeout } = {}) {
   const { env, req } = ctx
   const base = env.IDENTITY_AUTH_BASE_URL?.trim().replace(/\/+$/, '')
   if (!base) ctx.error(500, 'IDENTITY_AUTH_BASE_URL is required when AUTH_PROVIDER=identity.')
   const headers = { accept: 'application/json', 'content-type': 'application/json' }
   if (authorization) headers.authorization = authorization
   if (internal) headers['X-Identity-Internal-Token'] = internal
+  if (internal && path.startsWith('/internal/shared-user/')) {
+    headers['X-Identity-Shared-Phase'] = sharedWritePhase(env)
+  }
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey
   if (ctx.ip) headers['X-Forwarded-For'] = ctx.ip
   if (req.headers['user-agent']) headers['User-Agent'] = req.headers['user-agent']
-  const timeout = timeoutMs(env.IDENTITY_AUTH_TIMEOUT_MS, 1500, 100, 10000)
+  timeout ??= timeoutMs(env.IDENTITY_AUTH_TIMEOUT_MS, 1500, 100, 10000)
   const connectTimeout = timeoutMs(env.IDENTITY_AUTH_CONNECT_TIMEOUT_MS, 300, 50, 5000)
   const dispatcher = new Agent({ connectTimeout })
   let status, text
@@ -31,6 +53,9 @@ export async function request(ctx, path, payload, { method = 'POST', internal, a
       body: method === 'GET' || method === 'HEAD' ? undefined : JSON.stringify(payload),
     })
     status = res.status
+    if (path === '/internal/shared-user/execute' && res.headers.get('x-identity-shared-write') === sharedWritePhase(env)) {
+      ctx.header('X-Identity-Shared-Write', sharedWritePhase(env))
+    }
     text = await res.text()
   } catch {
     ctx.error(503, 'Identity provider is unavailable.')
@@ -41,6 +66,50 @@ export async function request(ctx, path, payload, { method = 'POST', internal, a
   try { data = JSON.parse(text) } catch {}
   if (!data || typeof data !== 'object') ctx.error(500, 'Identity provider response is not valid JSON.')
   return { status, data }
+}
+
+const accountWrites = new Set([
+  'v1/user/update', 'v1/person/update', 'v1/person/delete', 'v1/plugin-campus/password',
+  'v1/plugin-user/create-user', 'v1/plugin-user/batch-create-users', 'v1/plugin-user/update-user',
+  'v1/plugin-user/delete-user', 'v1/plugin-user/create-invitation', 'v1/plugin-user/delete-invitation',
+])
+const accessWrites = new Set([
+  'v1/plugin-user/change-role', 'v1/person/auth', 'v1/organization/create',
+  'v1/organization/update', 'v1/organization/bind-user', 'v1/organization/unbind-user',
+])
+
+// Select by the resolved route, never by a proxy marker or a caller-supplied action.
+export function sharedWrite(ctx) {
+  const phase = sharedWritePhase(ctx.env)
+  return phase !== 'off' && (accountWrites.has(ctx.route) || (phase === 'access' && accessWrites.has(ctx.route)))
+}
+
+async function execute(ctx, action, body, params, authorization) {
+  const internal = iamSecret(ctx.env)
+  if (!internal) ctx.error(503, 'Identity write service is not configured.')
+  // Batch creation and campus changes may hash many passwords.
+  // Never repeat a write after a timeout: the upstream may already have committed.
+  const result = await request(ctx, '/internal/shared-user/execute', { action, body, params }, {
+    internal, authorization, timeout: sharedTimeout(ctx.env),
+    idempotencyKey: authorization ? ctx.req.headers['idempotency-key'] : undefined,
+  })
+  if (result.status >= 300 && result.status < 400) ctx.error(502, 'Unexpected Identity redirect.')
+  return result
+}
+
+export async function forwardSharedWrite(ctx) {
+  const authorization = ctx.req.headers.authorization
+  if (!ctx.user || !authorization) ctx.error(401, '需要登录')
+  const { status, data } = await execute(ctx, ctx.route, ctx.body, ctx.params ?? {}, authorization)
+  ctx.status(status)
+  return data
+}
+
+// Only the legacy session lookup may supply this ID. There is no public touch route.
+export async function touchSharedUser(ctx, id) {
+  const { status, data } = await execute(ctx, 'v1/auth/touch', { id: +id }, {})
+  if (status === 401 || status === 403 || status === 404) ctx.error(401, 'Refresh token is invalid.')
+  if (status !== 200 || data.success !== true) ctx.error(503, 'Identity session update failed.')
 }
 
 export async function providerAuth(ctx, action, body) {
@@ -60,6 +129,24 @@ export async function providerAuth(ctx, action, body) {
 
 export async function proxyLifecycle(ctx, scope, path) {
   const { env, req } = ctx
+  if (sharedWritePhase(env) !== 'off') {
+    if (scope === 'invitation') {
+      // The management reads still use the shared SQL and Redis stores. The
+      // old public invitation API is disabled, including guest registration.
+      if (ctx.route === 'v1/plugin-user/invitations' || ctx.route === 'v1/plugin-user/invitation-records') return
+      ctx.error(403, '需要登录')
+    }
+    // A disabled or partially configured native handler must not re-enter the
+    // local writer, even if the proxy header was supplied by an external client.
+    if (req.headers['x-identity-lifecycle-proxy'] != null) ctx.error(503, 'Identity native handler is required.')
+    const { data, status } = await request(ctx, path + new URL(req.url, 'http://localhost').search, ctx.body, {
+      method: req.method, authorization: req.headers.authorization, idempotencyKey: req.headers['idempotency-key'],
+      timeout: sharedTimeout(env),
+    })
+    if (status >= 300 && status < 400) ctx.error(502, 'Unexpected Identity redirect.')
+    ctx.status(status)
+    return data
+  }
   if (req.headers['x-identity-lifecycle-proxy'] != null || env.IDENTITY_ACCOUNT_LIFECYCLE_PROVIDER?.toLowerCase() !== 'identity' ||
       !enabled(env.IDENTITY_ACCOUNT_LIFECYCLE_ENABLED) || !enabled(env['IDENTITY_ACCOUNT_' + scope.toUpperCase() + '_ENABLED'])) return
   const fallback = enabled(env.IDENTITY_ACCOUNT_LIFECYCLE_FALLBACK, true)

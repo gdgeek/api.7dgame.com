@@ -9,7 +9,7 @@ import { unsupportedRules } from './identity/rbac.js'
 import { codeSettings } from './identity/codes.js'
 import { smtpOptions } from './identity/mail.js'
 import { enabled } from './identity/common.js'
-import { useIdentity } from './identity/provider.js'
+import { sharedWriteConfigErrors, useIdentity } from './identity/provider.js'
 import { checkStorage, retained } from './scenes/publication.js'
 import { health, deployment } from './platform.js'
 import { configured as devicesConfigured, managementDisabled } from './devices.js'
@@ -57,7 +57,8 @@ export async function preflight(ctx) {
   } else if (!env.SECRET_ID || !env.SECRET_KEY) warnings.push('COS')
   if (!smtpOptions(env)) warnings.push('SMTP')
   if (env.SWAGGER_ENABLED !== 'false' && (!env.SWAGGER_USERNAME || !env.SWAGGER_PASSWORD)) warnings.push('SWAGGER')
-  if (useIdentity(ctx) && !env.IDENTITY_AUTH_BASE_URL?.trim()) failures.push('IDENTITY_AUTH_BASE_URL')
+  failures.push(...sharedWriteConfigErrors(env))
+  if (useIdentity(ctx) && !env.IDENTITY_AUTH_BASE_URL?.trim() && !failures.includes('IDENTITY_AUTH_BASE_URL')) failures.push('IDENTITY_AUTH_BASE_URL')
   return { ok: !failures.length, failures, warnings }
 }
 

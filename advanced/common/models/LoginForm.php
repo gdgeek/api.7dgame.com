@@ -4,6 +4,7 @@ namespace common\models;
 use Yii;
 use yii\base\Model;
 use api\modules\v1\models\User;
+use common\components\security\SharedIdentityGuard;
 /**
  * Login form
  */
@@ -57,8 +58,10 @@ class LoginForm extends Model
     {
         if ($this->validate()) {
             $user = $this->getUser();
-            $access_token = $user->generateAccessToken();
-            $user->save();
+            if (!SharedIdentityGuard::enabled()) {
+                $user->generateAccessToken();
+                $user->save();
+            }
             return Yii::$app->user->login($this->getUser(), $this->rememberMe ? 3600 * 24 * 30 : 0);
         }
         return false;
