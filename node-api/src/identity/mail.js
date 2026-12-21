@@ -2,7 +2,8 @@ import { randomInt } from 'node:crypto'
 import { createTransport } from 'nodemailer'
 import { phpJson } from '../format.js'
 import { codeTemplate } from './mail-template.js'
-import { localDate, now } from './common.js'
+import { localDate, now, secretMatches } from './common.js'
+import { revocationSecret, sharedWritePhase } from './provider.js'
 
 const application = 'XR UGC平台'
 const sender = ctx => ctx.env.MAILER_USERNAME || 'dev@bujiaban.com'
@@ -62,6 +63,32 @@ export async function deliver(ctx, email, message, name = '团队') {
   } catch {
     return false
   }
+}
+
+// Transport only. Identity owns code generation, cooldown and consumption.
+// Never forward caller-supplied translations, content, headers or attachments.
+async function relayCodeEmail(ctx) {
+  const { env, req, body } = ctx
+  // Use the same credential as the revocation callback only when separately enabled.
+  const secret = env.IDENTITY_SHARED_MAIL_RELAY_ENABLED === 'true' && sharedWritePhase(env) !== 'off'
+    ? revocationSecret(env) : undefined
+  if (!secret) {
+    ctx.error(404, 'Internal mail relay is not configured.')
+  }
+  const token = req.headers['x-identity-internal-token']
+  if (typeof token !== 'string' || !secretMatches(secret, token)) ctx.error(403, 'Invalid internal token.')
+
+  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json' ||
+      !body || typeof body !== 'object' || Array.isArray(body) ||
+      Object.keys(body).some(key => !['type', 'email', 'code', 'locale'].includes(key)) ||
+      !['password_reset_code', 'email_verification_code'].includes(body.type) ||
+      !validEmail(body.email) || typeof body.code !== 'string' || !/^[0-9]{6}$/.test(body.code) ||
+      (body.locale !== undefined && (typeof body.locale !== 'string' || !/^[a-z]{2}-[A-Z]{2}$/.test(body.locale)))) {
+    ctx.error(400, 'Invalid code email request.')
+  }
+  const message = mailBody(body.code, { locale: body.locale }, body.type === 'password_reset_code')
+  if (!await deliver(ctx, body.email, message)) ctx.error(503, 'Code email delivery failed.')
+  return { success: true }
 }
 
 export function mailKeys(address, reset) {
@@ -138,4 +165,7 @@ async function testMail(ctx) {
   return { success: false, error: { code: 'SEND_FAILED', message: '测试邮件发送失败' } }
 }
 
-export const mailRoutes = { 'v1/plugin/send-email': pluginMail, 'v1/email/test': testMail }
+export const mailRoutes = {
+  'v1/plugin/send-email': pluginMail, 'v1/email/test': testMail,
+  'v1/internal-identity/send-code-email': relayCodeEmail,
+}

@@ -2,7 +2,7 @@ import { error } from '../http.js'
 import { file, fileById } from '../assets/models.js'
 import { accessToken, revokeUserSessions } from './auth.js'
 import { enabled, ensureUserInfo, hashPassword, isId, localDate, now, organizations, passwordErrors, randomKey, roleNames, secretMatches } from './common.js'
-import { accountSecret, forwardSharedWrite, iamSecret, shadow, sharedWrite, sharedWritePhase } from './provider.js'
+import { forwardSharedWrite, iamSecret, revocationSecret, shadow, sharedWrite, sharedWritePhase } from './provider.js'
 
 function parseInfo(value) {
   if (typeof value !== 'string') return value
@@ -10,7 +10,9 @@ function parseInfo(value) {
 }
 
 async function profile(ctx, id) {
-  const row = await ctx.db.one('SELECT * FROM user_info WHERE user_id=? LIMIT 1', [id])
+  // Older schemas allow multiple profiles. Match the row Identity updates.
+  const order = sharedWritePhase(ctx.env) === 'off' ? '' : ' ORDER BY id ASC'
+  const row = await ctx.db.one('SELECT * FROM user_info WHERE user_id=?' + order + ' LIMIT 1', [id])
   if (!row) return null
   const { user_id, avatar_id, id: infoId, ...rest } = row
   return { ...rest, info: parseInfo(row.info), avatar: await fileById(ctx, avatar_id) }
@@ -123,7 +125,7 @@ async function creation(ctx) {
 
 function internal(probe) {
   return async ctx => {
-    const secret = probe ? iamSecret(ctx.env) : accountSecret(ctx.env)
+    const secret = probe ? iamSecret(ctx.env) : revocationSecret(ctx.env)
     if (!secret?.trim()) ctx.error(404, probe ? 'IAM shadow probe is not configured.' : 'Internal identity endpoint is not configured.')
     if (!secretMatches(secret.trim(), ctx.req.headers['x-identity-internal-token'])) ctx.error(403, 'Invalid internal token.')
     if (probe && !enabled(ctx.env.IDENTITY_IAM_SHADOW_COMPARE)) ctx.error(404, 'IAM shadow probe is not enabled.')

@@ -12,6 +12,14 @@ export function sharedWritePhase(env) {
   return phase
 }
 
+// Shared callback credential for revocation and the separately enabled mail relay.
+// Never reuse the opt-in fallback for issue-user-token or outbound account calls.
+export function revocationSecret(env) {
+  if (sharedWritePhase(env) === 'off') return accountSecret(env)
+  return env.IDENTITY_ACCOUNT_INTERNAL_TOKEN?.trim() || env.IDENTITY_INTERNAL_API_TOKEN?.trim() ||
+    (enabled(env.IDENTITY_SHARED_REVOKE_USE_IAM_TOKEN) ? env.IDENTITY_IAM_INTERNAL_API_TOKEN?.trim() : undefined)
+}
+
 export function sharedWriteConfigErrors(env) {
   try {
     if (sharedWritePhase(env) === 'off') return []
@@ -19,6 +27,7 @@ export function sharedWriteConfigErrors(env) {
   const missing = []
   if (!env.IDENTITY_AUTH_BASE_URL?.trim()) missing.push('IDENTITY_AUTH_BASE_URL')
   if (!iamSecret(env)) missing.push('IDENTITY_IAM_INTERNAL_API_TOKEN')
+  if (!revocationSecret(env)) missing.push('IDENTITY_ACCOUNT_INTERNAL_TOKEN')
   return missing
 }
 

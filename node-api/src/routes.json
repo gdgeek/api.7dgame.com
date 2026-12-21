@@ -93,6 +93,7 @@
     "OPTIONS v1/plugin-sn/<path:.*>": "v1/plugin-sn/options",
     "OPTIONS v1/plugin-sn": "v1/plugin-sn/options",
     "POST v1/internal-identity/revoke-sessions": "v1/internal-identity/revoke-sessions",
+    "POST v1/internal-identity/send-code-email": "v1/internal-identity/send-code-email",
     "POST v1/internal-identity/iam-shadow/user-info-probe": "v1/internal-identity/iam-shadow-user-info-probe",
     "POST v1/email/send-verification": "v1/email/send-verification",
     "POST v1/email/verify": "v1/email/verify",

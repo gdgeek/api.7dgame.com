@@ -1,6 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -10,7 +13,7 @@ import { authorize, guard } from '../src/access.js'
 import { cors, error, match } from '../src/http.js'
 import { accessToken, authenticate } from '../src/identity/auth.js'
 import { digest, now } from '../src/identity/common.js'
-import { sharedWrite, sharedWriteConfigErrors } from '../src/identity/provider.js'
+import { providerAuth, sharedWrite, sharedWriteConfigErrors } from '../src/identity/provider.js'
 
 function fixture(t, phase = 'accounts') {
   const requests = []
@@ -68,7 +71,9 @@ test('shared ownership is explicit and configuration mistakes cannot silently en
   ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'typo'
   assert.deepEqual(sharedWriteConfigErrors(ctx.env), ['IDENTITY_SHARED_WRITE_PHASE'])
   ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'accounts'
-  assert.deepEqual(sharedWriteConfigErrors(ctx.env), ['IDENTITY_AUTH_BASE_URL', 'IDENTITY_IAM_INTERNAL_API_TOKEN'])
+  assert.deepEqual(sharedWriteConfigErrors(ctx.env), [
+    'IDENTITY_AUTH_BASE_URL', 'IDENTITY_IAM_INTERNAL_API_TOKEN', 'IDENTITY_ACCOUNT_INTERNAL_TOKEN',
+  ])
   assert.equal(sharedWrite(ctx), true)
   ctx.route = 'v1/plugin-user/change-role'
   assert.equal(sharedWrite(ctx), false)
@@ -83,6 +88,97 @@ test('shared ownership is explicit and configuration mistakes cannot silently en
       'access-control-request-method': 'PUT', 'access-control-request-headers': 'Idempotency-Key, X-Identity-Internal-Token' } },
     header: (key, value) => { headers[key] = value } })
   assert.equal(headers['Access-Control-Allow-Headers'], 'Idempotency-Key')
+})
+
+test('shared profile reads select the smallest id across duplicate rows without updating any of them', async t => {
+  const { ctx, call } = fixture(t)
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  db.exec(`
+    CREATE TABLE user_info(id INT UNIQUE, user_id INT, info TEXT, gold INT, points INT, avatar_id INT);
+    CREATE TABLE file(id INT, url TEXT);
+    CREATE TABLE user(id INT, username TEXT, nickname TEXT, email TEXT, created_at INT, email_verified_at INT);
+    INSERT INTO user VALUES(7, 'fixture', NULL, NULL, 0, NULL);
+    INSERT INTO user_info VALUES(1, 8, NULL, 1, 1, NULL);
+  `)
+  for (let id = 8; id >= 2; id--) {
+    db.prepare('INSERT INTO user_info VALUES(?, 7, ?, ?, ?, ?)').run(id, JSON.stringify({ id }), id, 10 * id, id)
+    db.prepare('INSERT INTO file VALUES(?, ?)').run(id, 'avatar-' + id)
+  }
+  const before = db.prepare('SELECT * FROM user_info ORDER BY id').all()
+  ctx.paginate = () => ({ limit: 10, offset: 0 })
+  ctx.db.one = async (sql, args) => db.prepare(sql).get(...args)
+  ctx.db.query = async (sql, args) => sql.startsWith('SELECT id,username,') ? db.prepare(sql).all(...args) : []
+  for (const phase of ['accounts', 'access']) {
+    ctx.env.IDENTITY_SHARED_WRITE_PHASE = phase
+    for (const path of ['/v1/user/info', '/v1/user/get-data']) {
+      const { userInfo } = (await call('GET', path)).data
+      assert.deepEqual(userInfo.info, { id: 2 })
+      assert.equal(userInfo.avatar.url, 'avatar-2')
+      assert.deepEqual([userInfo.gold, userInfo.points], [2, 20])
+    }
+    assert.equal((await call('GET', '/v1/people'))[0].avatar.url, 'avatar-2')
+  }
+  assert.deepEqual(db.prepare('SELECT * FROM user_info ORDER BY id').all(), before)
+  ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'off'
+  ctx.db.one = async sql => { assert.equal(sql, 'SELECT * FROM user_info WHERE user_id=? LIMIT 1'); return null }
+  assert.equal((await call('GET', '/v1/user/info')).data.userInfo, null)
+})
+
+test('shared startup rejects a missing revocation callback credential before opening the listener', () => {
+  const child = spawnSync(process.execPath, [fileURLToPath(new URL('../src/index.js', import.meta.url))], {
+    env: {
+      IDENTITY_AUTH_BASE_URL: 'https://identity.example.test', IDENTITY_SHARED_WRITE_PHASE: 'access',
+      IDENTITY_IAM_INTERNAL_API_TOKEN: 'fixture-not-printed', PORT: '-1',
+    }, encoding: 'utf8', timeout: 5000,
+  })
+  assert.equal(child.status, 1)
+  assert.match(child.stderr, /Invalid Identity configuration: IDENTITY_ACCOUNT_INTERNAL_TOKEN/)
+  assert.doesNotMatch(child.stderr, /fixture-not-printed/)
+})
+
+test('IAM token reuse is opt-in for shared revocation only, with explicit credentials taking precedence', async t => {
+  const { ctx, call, requests } = fixture(t)
+  const env = ctx.env
+  delete env.IDENTITY_INTERNAL_API_TOKEN
+  let revoked = 0
+  ctx.redis = { eval: async (_, count, key, uid) => {
+    assert.deepEqual([count, key, uid], [1, 'refresh_token', 12])
+    revoked++
+    return 1
+  } }
+  const revoke = token => {
+    ctx.req.headers['x-identity-internal-token'] = token
+    return call('POST', '/v1/internal-identity/revoke-sessions', { legacyUserId: 12 })
+  }
+  for (const phase of ['accounts', 'access']) {
+    env.IDENTITY_SHARED_WRITE_PHASE = phase
+    for (const flag of ['', 'false', 'typo']) {
+      env.IDENTITY_SHARED_REVOKE_USE_IAM_TOKEN = flag
+      assert.deepEqual(sharedWriteConfigErrors(env), ['IDENTITY_ACCOUNT_INTERNAL_TOKEN'])
+      await assert.rejects(revoke('iam-fixture'), { status: 404 })
+    }
+    env.IDENTITY_SHARED_REVOKE_USE_IAM_TOKEN = 'true'
+    assert.deepEqual(sharedWriteConfigErrors(env), [])
+    await assert.rejects(revoke('wrong'), { status: 403 })
+    assert.equal((await revoke('iam-fixture')).data.revoked, 1)
+    await assert.rejects(providerAuth(ctx, 'issue-user-token', { legacyUserId: 12 }), { status: 500 })
+    assert.equal(requests.length, 0)
+    env.IDENTITY_INTERNAL_API_TOKEN = 'generic'
+    env.IDENTITY_ACCOUNT_INTERNAL_TOKEN = '  '
+    await assert.rejects(revoke('iam-fixture'), { status: 403 })
+    await revoke('generic')
+    env.IDENTITY_ACCOUNT_INTERNAL_TOKEN = 'specific'
+    await assert.rejects(revoke('generic'), { status: 403 })
+    await assert.rejects(revoke('iam-fixture'), { status: 403 })
+    await revoke('specific')
+    delete env.IDENTITY_INTERNAL_API_TOKEN
+    delete env.IDENTITY_ACCOUNT_INTERNAL_TOKEN
+  }
+  env.IDENTITY_SHARED_WRITE_PHASE = 'off'
+  assert.deepEqual(sharedWriteConfigErrors(env), [])
+  await assert.rejects(revoke('iam-fixture'), { status: 404 })
+  assert.equal(revoked, 6)
 })
 
 test('write aliases preserve action, original body, URL params, subject, idempotency key and business status', async t => {
