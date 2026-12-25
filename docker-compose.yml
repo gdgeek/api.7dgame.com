@@ -46,6 +46,12 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env.docker}
       MYSQL_SERVER_PUBLIC_KEY: /run/xrugc/public.pem
       REDIS_HOST: redis
+      ENABLE_WECHAT_MINI_LOGIN: "${ENABLE_WECHAT_MINI_LOGIN:-false}"
+      WECHAT_MINI_UNION_VERIFIED: "${WECHAT_MINI_UNION_VERIFIED:-false}"
+      WECHAT_MINI_APP_ID: "${WECHAT_MINI_APP_ID:-}"
+      WECHAT_MINI_SECRET: "${WECHAT_MINI_SECRET:-}"
+      WECHAT_MINI_VERSION: "${WECHAT_MINI_VERSION:-release}"
+      WECHAT_MINI_LEGACY_OFFICIAL_APP_ID: "${WECHAT_MINI_LEGACY_OFFICIAL_APP_ID:-}"
       JWT_KEY: /var/www/.ssh/jwt-key.pem
       JWT_PUB_KEY: /var/www/.ssh/jwt-key-pub.pem
     volumes:

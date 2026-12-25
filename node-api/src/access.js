@@ -79,6 +79,8 @@ export async function guard(ctx) {
   const [, controller, action] = route.split('/')
   ctx.can = permission => can(ctx, permission)
   ctx.authorize = permission => authorize(ctx, permission)
+  // WeChat mini endpoints authenticate a short-lived scene in the handler.
+  // The browser must additionally present its own key and exact issuing origin.
   if (open.has(route) || ['auth','wechat','internal-identity','task51-stage-b'].includes(controller)) return
   // The controller's guest exception does not skip mdm's independent permission filter.
   if (controller === 'plugin-user' && guestPlugin.includes(action)) ctx.error(403,'需要登录')

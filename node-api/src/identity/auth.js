@@ -31,7 +31,7 @@ export async function authenticate(ctx) {
   return userFromToken(ctx, token)
 }
 
-async function userFromToken(ctx, token) {
+export async function userFromToken(ctx, token) {
   if (!token) return null
   let payload
   try {
@@ -52,7 +52,7 @@ async function userFromToken(ctx, token) {
   return user
 }
 
-async function currentVersion(ctx, uid) {
+export async function currentVersion(ctx, uid) {
   try {
     const value = await ctx.redis.get('auth:session-version:v1:' + uid) ?? '0'
     if (/^(0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(+value)) return +value

@@ -7,6 +7,7 @@ import swaggerUi from 'swagger-ui-dist'
 import translations from './translations.json' with { type: 'json' }
 import schema from './openapi.json' with { type: 'json' }
 import { enabled, secretMatches, localDate, now } from './identity/common.js'
+import { miniLoginEnabled } from './identity/mini-login.js'
 import { wechatLoginEnabled } from './identity/wechat.js'
 import { sharedWritePhase } from './identity/provider.js'
 import { codeSettings, loginCodeClockError } from './identity/codes.js'
@@ -22,6 +23,7 @@ export function deployment({ env, header }) {
     wechatLogin: 'WECHAT_LOGIN', appleLogin: 'APPLE_LOGIN', geoIpLocale: 'GEO_IP_LOCALE',
     analytics: 'ANALYTICS', externalCdn: 'EXTERNAL_CDN',
   })) features[key] = key === 'wechatLogin' ? wechatLoginEnabled(env) : enabled(env['ENABLE_' + flag], !local)
+  features.wechatMiniLogin = miniLoginEnabled(env)
   return {
     deploymentMode: local ? 'local' : 'cloud',
     storageDriver: ['cos', 'local'].includes(driver) ? driver : local ? 'local' : 'cos',
