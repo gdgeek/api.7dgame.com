@@ -2,7 +2,7 @@ import { randomBytes, randomInt } from 'node:crypto'
 import { currentVersion, issue, userFromToken } from './auth.js'
 import { digest, enabled, isId, randomKey, secretMatches, throttle } from './common.js'
 import { accountSecret, providerAuth, sharedWritePhase, useIdentity } from './provider.js'
-import { approveBinding, bindingRequest, devBinding, devBindingEnabled, finishBinding } from './mini-dev-binding.js'
+import { approveBinding, bindingRequest, devBinding, devBindingEnabled, finishBinding, offerAccountChoice } from './mini-dev-binding.js'
 import { createMiniWechatClient } from './mini-wechat-client.js'
 
 const lifetime = 180
@@ -60,6 +60,13 @@ async function storage(ctx, operation) {
 async function start(ctx, origin, bind) {
   const denied = await throttle(ctx, 'rate_limit:wechat-mini:start:' + digest(ctx.ip), 60, 60)
   if (denied) return denied
+  const { linkOnMiss } = ctx.body
+  if (linkOnMiss !== undefined) {
+    if (!devBindingEnabled(ctx.env)) ctx.error(403, '开发站未启用微信绑定')
+    if (linkOnMiss !== true || bind || ctx.body.register !== undefined || ctx.body.purpose !== undefined) {
+      ctx.error(400, '请先扫码确认登录，再选择操作')
+    }
+  }
   const purpose = bind ? await bindingRequest(ctx) : undefined
   // Never overlap the AR device admin's unprefixed 32-character tickets.
   const scene = scenePrefix(ctx.env) + randomBytes(15).toString('hex')
@@ -67,7 +74,7 @@ async function start(ctx, origin, bind) {
   const checkNumber = String(randomInt(1_000_000)).padStart(6, '0')
   let image
   try { image = await client(ctx).image(scene) } catch { ctx.error(503, '小程序码暂时不可用') }
-  const record = { origin, ...purpose, browser: digest(browserKey), checkNumber, status: 'pending' }
+  const record = { origin, ...purpose, linkOnMiss, browser: digest(browserKey), checkNumber, status: 'pending' }
   const ok = await storage(ctx, () => ctx.redis.set(keyFor(ctx.env, scene), JSON.stringify(record), 'EX', lifetime, 'NX'))
   if (!ok) ctx.error(503, '请重新获取小程序码')
   return { scene, browserKey, checkNumber, image, expiresIn: lifetime }
@@ -132,6 +139,7 @@ async function inspect(ctx, key, record, commit) {
   const ttl = await storage(ctx, () => ctx.redis.pttl(key))
   if (ttl <= 0) return expired
   return {
+    ...(record.linkOnMiss ? { linkOnMiss: true } : {}),
     ...(record.purpose === 'bind' ? { purpose: 'bind', accountHint: record.accountHint, ...(record.register ? { register: true } : {}) } : {}),
     status: 'scanned', site: new URL(record.origin).host, checkNumber: record.checkNumber,
     expiresIn: Math.ceil(ttl / 1000), phoneKey,
@@ -141,6 +149,9 @@ async function inspect(ctx, key, record, commit) {
 async function confirm(ctx, key, record, commit) {
   const { approved, phoneKey, checkNumber, code } = ctx.body
   if (!ownsScan(record, phoneKey) || !secretMatches(checkNumber, record.checkNumber)) return expired
+  if (ctx.body.linkOnMiss !== undefined && (ctx.body.linkOnMiss !== true || !record.linkOnMiss || !approved)) {
+    ctx.error(400, '请核对本次登录请求')
+  }
   if (typeof approved !== 'boolean') ctx.error(400, '请明确确认或取消登录')
   if (!approved) {
     if (code !== undefined) ctx.error(400, '取消登录无需微信凭证')
@@ -160,6 +171,11 @@ async function confirm(ctx, key, record, commit) {
   let binding = devBindingEnabled(ctx.env) ? await devBinding(ctx, identity) : undefined
   if (binding === undefined && typeof unionid === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(unionid)) {
     binding = await resolveBinding(ctx, { unionid })
+  }
+  // Older phones may approve login only. Never upgrade that approval to
+  // permission to link an account, nor offer linking after a conflict.
+  if (binding === undefined && record.linkOnMiss && ctx.body.linkOnMiss === true) {
+    return offerAccountChoice(ctx, record, identity, commit)
   }
   const status = binding ? 'confirmed' : 'fallback'
   const sessionVersion = binding && sharedWritePhase(ctx.env) !== 'off' ? await currentVersion(ctx, binding.uid) : undefined
@@ -204,11 +220,15 @@ async function handle(ctx, action) {
   const raw = await storage(ctx, () => ctx.redis.get(key))
   if (!raw) return expired
   const record = JSON.parse(raw)
-  if ((record.purpose === 'bind' || record.subject) && !devBindingEnabled(ctx.env)) return expired
-  const commit = next => storage(ctx, () => ctx.redis.eval(transition, 1, key, raw, next ? JSON.stringify(next) : ''))
+  if ((record.purpose === 'bind' || record.subject || record.linkOnMiss) && !devBindingEnabled(ctx.env)) return expired
+  const commit = (next, expected = raw) => storage(ctx, () => ctx.redis.eval(
+    transition, 1, key, expected, next ? JSON.stringify(next) : ''))
   if (action === 'inspect') return inspect(ctx, key, record, commit)
   if (action === 'confirm') return confirm(ctx, key, record, commit)
   if (record.origin !== origin || typeof browserKey !== 'string' || !secretMatches(digest(browserKey), record.browser)) return expired
+  // A submitted form has already claimed this scan. Neither a stale poll
+  // nor a second submit may clear the claim during the account transaction.
+  if (record.status === 'submitting') return expired
   if (action === 'bind-finish') return finishBinding(ctx, key, record, commit)
   if (action === 'cancel') {
     // Between the read and delete a phone can scan and then decide. Retry only
@@ -217,11 +237,13 @@ async function handle(ctx, action) {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (await storage(ctx, () => ctx.redis.eval(transition, 1, key, current, ''))) break
       current = await storage(ctx, () => ctx.redis.get(key))
-      if (!current || JSON.parse(current).browser !== record.browser) break
+      if (!current) break
+      const latest = JSON.parse(current)
+      if (latest.browser !== record.browser || latest.status === 'submitting') break
     }
     return expired
   }
-  if (record.status === 'pending' || record.status === 'scanned' || record.status === 'binding') return { status: record.status }
+  if (['pending', 'scanned', 'binding', 'unbound'].includes(record.status)) return { status: record.status }
   if (!await commit()) return expired
   if (record.status === 'cancelled') return { status: 'cancelled' }
   if (record.status !== 'confirmed') return fallback

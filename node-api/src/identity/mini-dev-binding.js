@@ -93,7 +93,7 @@ function registrationAuthority(ctx) {
   return internal
 }
 
-// Registration is a distinct, double-confirmed operation. Only Identity can
+// Registration is an explicit, separate operation. Only Identity can
 // create a shared account, assign the ordinary user role and bind atomically.
 async function register(ctx, record, username, password) {
   const internal = registrationAuthority(ctx)
@@ -120,8 +120,55 @@ async function register(ctx, record, username, password) {
   }
 }
 
+// A trial login can offer the two choices only after the original phone
+// explicitly approved that intent. Keep only opaque identity hashes and
+// the original browser pairing until the existing three-minute deadline.
+export async function offerAccountChoice(ctx, record, identity, commit) {
+  const subject = subjects(ctx.env, identity)
+  if (subject && (!subject.union || !await conflict(ctx.db, null, subject.union))) {
+    try {
+      await ctx.db.query('SELECT user_id,subject_hash,union_hash FROM wechat_mini_dev_binding LIMIT 0')
+      const next = { origin: record.origin, browser: record.browser, linkOnMiss: true, ...subject, status: 'unbound' }
+      return { status: await commit(next) ? 'unbound' : 'expired' }
+    } catch (err) {
+      if (!missing(err)) throw err
+    }
+  }
+  return { status: await commit({ ...record, status: 'fallback' }) ? 'fallback' : 'expired' }
+}
+
+async function submitChoice(ctx, key, record, commit) {
+  if (record.status !== 'unbound' || !record.subject) return { status: 'expired' }
+  const { linkOnMiss, approved, username, password, register: signup, bindingCode, purpose } = ctx.body
+  if (approved !== true || linkOnMiss !== true || purpose !== undefined || bindingCode !== undefined ||
+      (signup !== undefined && signup !== true) || !validUsername(username) ||
+      typeof password !== 'string' || !password || password.length > 1024) ctx.error(400, '请确认账号和密码')
+
+  // Reserve before asking Identity to perform any work. Bad credentials
+  // may be corrected within the same scan. Never retry ambiguous writes.
+  const locked = { ...record, status: 'submitting', attempt: (record.attempt || 0) + 1 }
+  const expected = JSON.stringify(locked)
+  if (!await commit(locked)) return { status: 'expired' }
+  let retry = false
+  try {
+    const limited = await throttle(ctx, 'rate_limit:wechat-mini:choice:' + key, 5, 180)
+    if (limited) return limited
+    return signup ? await register(ctx, record, username, password) : await link(ctx, record, username, password)
+  } catch (err) {
+    retry = [400, 401, 409].includes(err.status)
+    if (!signup && [400, 401].includes(err.status)) ctx.error(401, '账号或密码不正确')
+    throw err
+  } finally {
+    // The claimed state is already terminal even when cleanup is unavailable.
+    // Never let a Redis cleanup error hide a successful session from its owner.
+    await commit(retry ? { ...locked, status: 'unbound' } : undefined, expected).catch(() => {})
+  }
+}
+
 export async function finishBinding(ctx, key, record, commit) {
-  // One submission only, including incorrect phone codes or failed passwords.
+  if (record.linkOnMiss) return submitChoice(ctx, key, record, commit)
+  if (ctx.body.linkOnMiss !== undefined) return { status: 'expired' }
+  // A legacy dedicated binding QR still needs its one-time phone code.
   if (record.purpose !== 'bind' || record.status !== 'binding' || !await commit()) return { status: 'expired' }
   const { username, password, approved, bindingCode } = ctx.body
   if (ctx.body.register !== record.register || approved !== true || !validUsername(username) || !secretMatches(record.accountHash, digest(username)) ||
@@ -130,7 +177,10 @@ export async function finishBinding(ctx, key, record, commit) {
     !secretMatches(record.codeHash, proof(key, bindingCode))) reject(ctx)
 
   if (record.register === true) return register(ctx, record, username, password)
+  return link(ctx, record, username, password)
+}
 
+async function link(ctx, record, username, password) {
   // Use the existing login handler with its shared rate limit and authoritative
   // Identity provider. Never send any of the mini-program proofs to Identity.
   const result = await authRoutes['v1/auth/login']({ ...ctx, body: { username, password } })

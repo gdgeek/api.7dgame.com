@@ -11,7 +11,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { createServer } from 'node:http'
 import { decodeJwt, SignJWT } from 'jose'
 import { application } from '../src/app.js'
-import { hashPassword, digest } from '../src/identity/common.js'
+import { hashPassword, verifyPassword, digest } from '../src/identity/common.js'
 import { connect } from '../src/database.js'
 import { databasePlan } from '../src/console/schema.js'
 
@@ -302,11 +302,196 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
     assert.equal(requests[2].internal,'fixture-session')
     assert.equal(requests[2].input.legacyUserId,45)
   })
+
+  await t.test('one approved trial scan can link or explicitly register across both nodes', async t => {
+    // This isolated Redis database has independent rate limits from the older two-code flow.
+    await Promise.all([a.redis.select(1), b.redis.select(1)])
+    const existing = { username:'fixtureExisting', password:'Correct!' + randomBytes(12).toString('hex') }
+    const fresh = { username:'fixtureFresh', password:'Create!' + randomBytes(12).toString('hex') }
+    await db.query('INSERT INTO user(id,username,password_hash) VALUES(46,?,?)',
+      [existing.username,await hashPassword(existing.password)])
+    await redis.set('auth:session-version:v1:46','7')
+    const requests = []
+    const login = '/v1/auth/login'
+    const register = '/internal/account/mini-dev-register'
+    const issue = '/internal/auth/issue-user-token'
+    const authority = createServer(async (req,res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const input = JSON.parse(body)
+      const internal = req.headers['x-identity-internal-token']
+      requests.push({ path:req.url, input, internal })
+      const send = (status, data) => res.writeHead(status,{'Content-Type':'application/json'}).end(JSON.stringify(data))
+      let uid
+      if (req.url === login) {
+        const row = await db.one('SELECT id,password_hash FROM user WHERE username=? AND status=10',[input.username])
+        if (!row || !await verifyPassword(input.password, row.password_hash)) {
+          return send(401,{ code:'INVALID_CREDENTIALS', message:'Username or password is invalid.' })
+        }
+        uid = row.id
+      } else if (req.url === register && internal === env.IDENTITY_IAM_INTERNAL_API_TOKEN) {
+        if (await db.one('SELECT id FROM user WHERE username=?',[input.username])) return send(409,{ code:'CONFLICT' })
+        uid = 47
+        await db.transaction(async conn => {
+          await conn.query('INSERT INTO user(id,username,password_hash) VALUES(?,?,?)',
+            [uid,input.username,await hashPassword(input.password)])
+          await conn.query('INSERT INTO wechat_mini_dev_binding(user_id,subject_hash,union_hash) VALUES(?,?,?)',
+            [uid,input.subjectHash,input.unionHash])
+        })
+      } else if (req.url === issue && internal === env.IDENTITY_TOKEN_ISSUANCE_INTERNAL_API_TOKEN) {
+        uid = input.legacyUserId
+      } else return send(404,{})
+      const version = Number(await redis.get('auth:session-version:v1:' + uid) ?? 0)
+      if (req.url === issue && input.sessionVersion !== version) return send(401,{ code:'SESSION_REVOKED' })
+      const accessToken = await new SignJWT({ uid, roles:['user'], session_version:version, session_id:'sv1.' + version + '.fixture' })
+        .setSubject(String(uid)).setProtectedHeader({alg:'ES256'}).setIssuedAt().setExpirationTime('5m').sign(pair.privateKey)
+      const token = { accessToken, refreshToken:randomBytes(32).toString('hex'), expires:new Date(Date.now()+300000).toISOString() }
+      if (req.url === register) return send(200,{ success:true, uid, token })
+      // Native Identity POST login / issue-user-token has no top-level uid.
+      return send(201,{ success:true, message:'login', token:{ ...token, token:accessToken, tokenType:'Bearer' } })
+    })
+    servers.push(authority)
+    authority.listen(0,'127.0.0.1')
+    await once(authority,'listening')
+    env.IDENTITY_AUTH_BASE_URL = 'http://127.0.0.1:' + authority.address().port
+
+    const identity = name => ({ openid:'mini-openid-fixture-' + name, unionid:'mini-union-fixture-' + name })
+    let exchanges = 0
+    miniWechatClient.identity = async code => {
+      exchanges++
+      return code === 'collision' ? { ...identity(code),unionid:direct } : identity(code)
+    }
+    const expired = { status:'expired' }, unbound = { status:'unbound' }
+    const counts = async () => db.one('SELECT (SELECT COUNT(*) FROM user) users, (SELECT COUNT(*) FROM wechat_mini_dev_binding) grantsCount')
+    const start = async (code, link = true) => {
+      const opt = link ? { linkOnMiss:true } : {}
+      const {scene,browserKey,checkNumber} = await b0('start', opt)
+      const info = await b1('inspect',{scene})
+      assert.equal(info.status,'scanned')
+      assert.equal(info.linkOnMiss,opt.linkOnMiss)
+      assert.equal(info.checkNumber,checkNumber)
+      assert.equal(info.site,'d.dev.xrugc.com')
+      return {
+        browser:{ scene,browserKey },
+        phone:{ scene,phoneKey:info.phoneKey,checkNumber,approved:true,code,...opt }
+      }
+    }
+    const approve = async code => {
+      const {browser,phone} = await start(code)
+      assert.deepEqual(await b0('confirm',phone),unbound)
+      assert.deepEqual(await b1('poll',browser),unbound)
+      assert.deepEqual(await b0('poll',browser),unbound)
+      assert.deepEqual(await b1('confirm',phone),expired)
+      return { ...browser, approved:true, linkOnMiss:true }
+    }
+    const checkLogin = async (code, uid, version, optIn) => {
+      const {browser,phone} = await start(code,optIn)
+      assert.deepEqual(await b1('confirm',phone),{ status:'confirmed' })
+      const result = await b0('poll',browser)
+      assert.equal(result.status,'confirmed')
+      assert.equal(decodeJwt(result.token.accessToken).uid,uid)
+      assert.deepEqual(requests.at(-1),{ path:issue, internal:env.IDENTITY_TOKEN_ISSUANCE_INTERNAL_API_TOKEN,
+        input:{ legacyUserId:uid, sessionVersion:version } })
+      assert.deepEqual(await b1('poll',browser),expired)
+    }
+
+    await t.test('both sides opt in, and a cancellation or expiry cannot create any account',async () => {
+      const before = await counts()
+      const old = await start('old-client',false)
+      assert.deepEqual(await b1('confirm',old.phone),{ status:'fallback' })
+      assert.deepEqual(await b0('poll',old.browser),{ status:'fallback' })
+      assert.deepEqual(await b1('bind-finish',{...old.browser,...fresh,approved:true,linkOnMiss:true,register:true}),expired)
+      const legacy = await start('legacy-phone')
+      assert.deepEqual(await b0('confirm',{...legacy.phone,linkOnMiss:undefined}),{ status:'fallback' })
+      assert.deepEqual(await b1('poll',legacy.browser),{ status:'fallback' })
+      const collision = await start('collision')
+      assert.deepEqual(await b0('confirm',collision.phone),{ status:'fallback' })
+      assert.deepEqual(await b1('poll',collision.browser),{ status:'fallback' })
+      const { browser,phone } = await start('cancelled')
+      assert.deepEqual(await b1('confirm',{ ...phone,approved:false,code:undefined,linkOnMiss:undefined }),{ status:'cancelled' })
+      assert.deepEqual(await b0('poll',browser),{ status:'cancelled' })
+      const cancelled = await approve('cancel-after')
+      await b1('cancel',{scene:cancelled.scene,browserKey:cancelled.browserKey})
+      assert.deepEqual(await b0('bind-finish',{...cancelled,...fresh,register:true}),expired)
+      const timeout = await approve('time-limit')
+      const keys = await redis.keys('auth:wechat-mini:v1:*')
+      assert.equal(keys.length,1)
+      await redis.pexpire(keys[0],1)
+      await wait(15)
+      assert.deepEqual(await b1('bind-finish',{...timeout,...fresh,register:true}),expired)
+      assert.deepEqual(await b0('poll',timeout),expired)
+      assert.deepEqual(await counts(),before)
+      assert.equal(requests.length,0)
+    })
+
+    await t.test('a wrong password never registers, and the same scan accepts a retry with the right password',async () => {
+      const before = await counts(), scans = exchanges
+      const grant = await approve('existing')
+      const body = { ...grant,...existing }
+      assert.deepEqual(await b1('bind-finish',{...body,browserKey:'other-browser'}),expired)
+      await b1('bind-finish',{ ...body,linkOnMiss:undefined },400)
+      await b1('bind-finish',{ ...body,approved:false },400)
+      await b0('bind-finish',{ ...body,password:'invalid' },401)
+      assert.deepEqual(await counts(),before)
+      assert.deepEqual(requests.map(r=>r.path),[login])
+      assert.deepEqual(await b1('poll',grant),unbound)
+      const linked = await b1('bind-finish',body)
+      assert.equal(linked.status,'confirmed')
+      const claims = decodeJwt(linked.token.accessToken)
+      assert.deepEqual([claims.uid,claims.session_version],[46,7])
+      assert.equal(exchanges,scans+1)
+      assert.deepEqual(requests.at(-1),{ path:login,input:existing,internal:undefined })
+      assert.deepEqual(await b0('bind-finish',body),expired)
+      assert.deepEqual(await counts(),{ users:before.users, grantsCount:before.grantsCount+1 })
+      await checkLogin('existing',46,7,true)
+    })
+
+    await t.test('explicit registration retries a duplicate name and creates only one account from one scan',async () => {
+      const before = await counts(), scans = exchanges
+      const grant = await approve('registration')
+      const body = { ...grant,...fresh,register:true }
+      await b0('bind-finish',{...body,username:existing.username},409)
+      assert.deepEqual(await counts(),before)
+      assert.deepEqual(await b1('poll',grant),unbound)
+      const results = await Promise.all([b0('bind-finish',body),b1('bind-finish',body)])
+      assert.deepEqual(results.map(r=>r.status).sort(),['confirmed','expired'])
+      assert.equal(decodeJwt(results.find(r=>r.token).token.accessToken).uid,47)
+      assert.equal(exchanges,scans+1)
+      assert.equal(requests.filter(r=>r.path===register).length,2)
+      const id = identity('registration')
+      assert.deepEqual(requests.at(-1),{ path:register,internal:env.IDENTITY_IAM_INTERNAL_API_TOKEN,
+        input:{...fresh,subjectHash:digest(JSON.stringify([env.WECHAT_MINI_APP_ID,id.openid])),unionHash:digest(id.unionid.toLowerCase())} })
+      assert.deepEqual(await counts(),{ users:before.users+1,grantsCount:before.grantsCount+1 })
+      await checkLogin('registration',47,0,false)
+      await checkLogin('registration',47,0,true)
+    })
+
+    if (process.env.BUJIABAN_MP_BUILD) {
+      await t.test('compiled trial phone opts in only on approval and hands off unbound scans',
+        () => verifyBuiltPhone(process.env.BUJIABAN_MP_BUILD, b0, b1, 'existing', 'trial', { linkOnMiss:true, uid:46 }))
+    }
+
+    await t.test('the five-attempt limit is shared by registration and binding across nodes',async () => {
+      const before = await counts()
+      const grant = await approve('rate-limited')
+      const wrong = { ...grant,...existing,password:'invalid' }
+      const duplicate = { ...grant,...fresh,register:true }
+      for (let i=0;i<2;i++) {
+        await b0('bind-finish',wrong,401)
+        await b1('bind-finish',duplicate,409)
+      }
+      await b0('bind-finish',wrong,401)
+      const sent = requests.length
+      await b1('bind-finish',duplicate,429)
+      assert.equal(requests.length,sent)
+      assert.deepEqual(await counts(),before)
+    })
+  })
 })
 
 // Optional sibling-project check. Replace only uni-app's platform bridge. All
 // requests go to the two loopback listeners above, never to the production host.
-async function verifyBuiltPhone(buildPath, browser, phone, direct, envVersion) {
+async function verifyBuiltPhone(buildPath, browser, phone, direct, envVersion, { linkOnMiss, uid = 42 } = {}) {
   const build = resolve(buildPath)
   const require = createRequire(join(build, 'app.js'))
   const id = require('./project.config.json').appid
@@ -324,7 +509,7 @@ async function verifyBuiltPhone(buildPath, browser, phone, direct, envVersion) {
   require.cache[vendor] = platform
   try {
     const site = require(client)
-    for (const expected of ['cancelled', 'fallback', 'confirmed']) {
+    for (const expected of ['cancelled', linkOnMiss ? 'unbound' : 'fallback', 'confirmed']) {
       let logins = 0
       wx.login = ({ success }) => {
         logins++
@@ -338,13 +523,15 @@ async function verifyBuiltPhone(buildPath, browser, phone, direct, envVersion) {
         assert.equal(method, 'POST')
         assert.equal(header.Authorization, undefined)
         assert.equal(data.browserKey, undefined)
+        assert.equal(data.linkOnMiss, data.approved ? linkOnMiss : undefined)
         phone(match[1], data).then(body => success({ data: body, statusCode: 200 }), fail)
       }
-      const { scene, browserKey, checkNumber } = await browser('start')
+      const { scene, browserKey, checkNumber } = await browser('start',{ linkOnMiss })
       const session = { scene, browserKey }
       const scanner = site.createSiteScanner(site.takeSiteLoginScene(scene))
       const review = await scanner.inspect(() => false)
       assert.equal(review.origin, siteOrigin)
+      assert.equal(review.linkOnMiss,linkOnMiss)
       assert.equal(review.confirmationCode, checkNumber)
       assert.equal(logins, 0)
       assert.deepEqual(await browser('poll', session), { status: 'scanned' })
@@ -353,8 +540,12 @@ async function verifyBuiltPhone(buildPath, browser, phone, direct, envVersion) {
       assert.equal(logins, approved ? 1 : 0)
       const result = await browser('poll', session)
       assert.equal(result.status, expected)
-      if (expected === 'confirmed') assert.equal(decodeJwt(result.token.accessToken).uid, 42)
+      if (expected === 'confirmed') assert.equal(decodeJwt(result.token.accessToken).uid, uid)
       else assert.equal(result.token, undefined)
+      if (expected === 'unbound') {
+        assert.deepEqual(await browser('poll', session), { status:'unbound' })
+        await browser('cancel', session)
+      }
       assert.deepEqual(await browser('poll', session), { status: 'expired' })
     }
   } finally {

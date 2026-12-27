@@ -30,7 +30,11 @@ test('binding contract keeps the phone code separate from the browser status and
   assert.deepEqual(start.required, ['username'])
   assert.equal(start.properties.username.maxLength, 255)
   const finish = request('bind-finish')
-  assert.deepEqual(new Set(finish.required), new Set(['scene', 'browserKey', 'username', 'password', 'bindingCode', 'approved']))
+  assert.deepEqual(new Set(finish.required), new Set(['scene', 'browserKey', 'username', 'password', 'approved']))
+  assert.deepEqual(finish.oneOf, [
+    { required: ['bindingCode'], not: { required: ['linkOnMiss'] } },
+    { required: ['linkOnMiss'], not: { required: ['bindingCode'] } },
+  ])
   assert.equal(finish.properties.password.writeOnly, true)
   assert.equal(finish.properties.bindingCode.writeOnly, true)
   assert.deepEqual(finish.properties.approved.enum, [true])
@@ -44,7 +48,19 @@ test('binding contract keeps the phone code separate from the browser status and
   assert.ok(state('bind-finish', 'expired'))
 })
 
-test('registration is explicit on both browser requests, the inspected purpose and the phone approval', () => {
+test('one-scan login has distinct desktop and phone consent and an unbound handoff', () => {
+  for (const action of ['start', 'confirm', 'bind-finish']) assert.deepEqual(request(action).properties.linkOnMiss.enum, [true])
+  for (const action of ['confirm', 'poll']) {
+    const unbound = response(action).oneOf.find(branch => branch.properties.status.enum.includes('unbound'))
+    assert.deepEqual(Object.keys(unbound.properties), ['status'])
+  }
+  const allowed = request('confirm').oneOf.find(branch => branch.required?.includes('linkOnMiss'))
+  assert.deepEqual(allowed.required, ['code', 'linkOnMiss'])
+  assert.deepEqual(allowed.properties.approved.enum, [true])
+  assert.deepEqual(response('inspect').oneOf.find(branch => branch.properties.linkOnMiss).properties.linkOnMiss.enum, [true])
+})
+
+test('legacy dedicated registration is explicit on both browser requests, the inspected purpose and the phone approval', () => {
   for (const action of ['bind-start', 'bind-finish', 'confirm']) {
     const body = request(action)
     assert.deepEqual(body.properties.register.enum, [true])
