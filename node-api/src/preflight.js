@@ -1,3 +1,4 @@
+import { usesOwnerGuard } from './identity/wechat-history.js'
 import { getHeapStatistics } from 'node:v8'
 // Deliberately read-only. This checks local configuration and the selected
 // schema, without issuing a token, sending email or contacting a cloud service.
@@ -40,7 +41,12 @@ export async function preflight(ctx) {
       const available = new Set(rows.map(row => row.TABLE_NAME))
       const tables = [...required]
       if (login?.read !== 'redis') tables.push('user_linked')
-      if (deployment({env,header(){}}).features.wechatLogin) tables.push('token','wechat','wx')
+      const features = deployment({env,header(){}}).features
+      if (features.wechatLogin) tables.push('token','wechat')
+      if (features.wechatLogin || features.wechatMiniLogin) {
+        if (await usesOwnerGuard(db, env)) tables.push('wechat_mini_dev_binding', 'wechat_dev_owner_guard')
+        else tables.push('wx')
+      }
       if (enabled(env.TASK51_STAGE_B_COORDINATOR_ENABLED)) tables.push('task51_stage_b_execution', 'task51_stage_b_transition')
       for (const name of tables) if (!available.has(name)) failures.push('table:' + name)
       if (['auth_rule','auth_item','auth_item_child'].every(name=>available.has(name)) &&

@@ -1,3 +1,4 @@
+import { usesOwnerGuard } from './wechat-history.js'
 import { phpJson } from '../format.js'
 import { issue } from './auth.js'
 import { hashPassword, localDate, now, passwordErrors, randomKey } from './common.js'
@@ -81,12 +82,13 @@ async function qr(ctx) {
   return { qrcode: { url, ticket }, token: scene, lifetime }
 }
 
-async function find(db, value, lock) {
+async function find(db, env, value, lock) {
   const suffix = lock ? ' FOR UPDATE' : ''
   // The legacy wx index is non-unique, and both tables can use a
   // case-insensitive collation. A credential must have exactly one owner.
   let record
-  for (const table of ['wechat', 'wx']) {
+  const tables = await usesOwnerGuard(db, env) ? ['wechat'] : ['wechat', 'wx']
+  for (const table of tables) {
     const rows = await db.query('SELECT * FROM ' + table + ' WHERE token=? LIMIT 2' + suffix, [value])
     if (!rows.length) continue
     if (record || rows.length !== 1 || rows[0].token !== value) return
@@ -134,11 +136,11 @@ function resolve(action) {
       const { username, password } = ctx.body
       if (typeof username !== 'string' || !username || username === '0') ctx.error(400, 'username is required')
       if (typeof password !== 'string' || !password || password === '0') ctx.error(400, 'password is required')
-      available(ctx, await find(ctx.db, value))
+      available(ctx, await find(ctx.db, ctx.env, value))
       await validateRegistration(ctx, username, password)
       const hash = await hashPassword(password)
       return ctx.db.transaction(async db => {
-        const record = await find(db, value, true)
+        const record = await find(db, ctx.env, value, true)
         available(ctx, record)
         if (await db.one('SELECT id FROM user WHERE username=?', [username])) ctx.error(400, phpJson({ username: duplicate(username) }))
         const openid = record.row.wx_openid
@@ -149,7 +151,7 @@ function resolve(action) {
         return { success: true, message: 'register', uid: user.id, token }
       })
     }
-    const record = await find(ctx.db, value)
+    const record = await find(ctx.db, ctx.env, value)
     if (action === 'refresh') return record
       ? { success: true, message: record.user ? 'signin' : 'signup', token: value }
       : { success: false, message: 'pending' }

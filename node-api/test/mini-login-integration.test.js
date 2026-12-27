@@ -13,6 +13,7 @@ import { decodeJwt, SignJWT } from 'jose'
 import { application } from '../src/app.js'
 import { hashPassword, verifyPassword, digest } from '../src/identity/common.js'
 import { connect } from '../src/database.js'
+import { wechatRoutes } from '../src/identity/wechat.js'
 import { databasePlan } from '../src/console/schema.js'
 
 // No caller-supplied endpoints. Only disposable, local, loopback-published containers.
@@ -841,6 +842,55 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
         await checkLogin(code,legacy.uid,version,true)
         assert.deepEqual(await publicRows(),original)
         assert.deepEqual(await counts(),linked)
+
+        // The trial can retire all scan history without changing which account
+        // an in-flight or future approval authorizes. Only disposable fixtures.
+        const inflight = await start(code)
+        assert.deepEqual(await b1('confirm',inflight.phone),{status:'confirmed'})
+        await db.query(`CREATE TABLE wechat_dev_owner_guard AS
+          SELECT user_id,SHA2(LOWER(TRIM(?)),256) open_hash,SHA2(?,256) exact_open_hash,subject_hash,union_hash
+          FROM wechat_mini_dev_binding WHERE user_id=?`,[openid,openid,legacy.uid])
+        await db.query('RENAME TABLE wx TO wx_test_archive')
+        try {
+          const result = await b0('poll',inflight.browser)
+          assert.equal(decodeJwt(result.token.accessToken).uid,legacy.uid)
+          await checkLogin(code,legacy.uid,version,true)
+          await checkLogin('OfficialOnly',52,0,true)
+          const refresh = token => wechatRoutes['v1/wechat/refresh']({
+            db,env:{...env,ENABLE_WECHAT_LOGIN:'true',WECHAT_APP_ID:'fixture',WECHAT_SECRET:'fixture',WECHAT_TOKEN:'fixture'},
+            query:{token},
+          })
+          const ticket = 'fixture-guard-ticket'
+          assert.deepEqual(await refresh(ticket),{success:false,message:'pending'})
+          await db.query('UPDATE wechat SET token=? WHERE openid=?',[ticket,openid])
+          assert.deepEqual(await refresh(ticket),{success:true,message:'signin',token:ticket})
+          await db.query('UPDATE wechat SET token=NULL WHERE openid=?',[openid])
+          await legacyOpen(null)
+          await denied(code)
+          await legacyOpen(openid)
+          await db.query('UPDATE user SET status=0 WHERE id=?',[legacy.uid])
+          await denied(code)
+          await db.query('UPDATE user SET status=10 WHERE id=?',[legacy.uid])
+          const move = (from,to) => db.query('UPDATE wechat_mini_dev_binding SET user_id=? WHERE user_id=?',[to,from])
+          await move(legacy.uid,primary.uid)
+          await denied(code)
+          await move(primary.uid,legacy.uid)
+          await db.query('UPDATE wechat SET unionid=NULL WHERE openid=?',[openid])
+          await denied(code)
+          await db.query('UPDATE wechat SET unionid=? WHERE openid=?',[identity(code).unionid,openid])
+          await checkLogin(code,legacy.uid,version,true)
+          await db.query('DELETE FROM wechat_mini_dev_binding WHERE user_id=?',[legacy.uid])
+          await legacyOpen(null)
+          await denied(code)
+          await denied(code,false)
+          await legacyOpen(openid)
+          await denied(code)
+          const choice = await approve('NewAfterArchive')
+          await b0('cancel',choice)
+        } finally {
+          await db.query('RENAME TABLE wx_test_archive TO wx')
+          await db.query('DROP TABLE wechat_dev_owner_guard')
+        }
       })
 
       await t.test('multiple scan rows never qualify on older schemas without unique indexes',async () => {

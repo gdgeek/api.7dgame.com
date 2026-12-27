@@ -2,13 +2,9 @@ import { randomInt } from 'node:crypto'
 import { authRoutes, currentVersion, loginForDevBinding, userFromToken } from './auth.js'
 import { digest, isId, secretMatches, throttle } from './common.js'
 import { iamSecret, request, sharedWritePhase, useIdentity } from './provider.js'
+import { devBindingEnabled, usesOwnerGuard } from './wechat-history.js'
 
-// Only the isolated development database can opt in, via a separate table.
-// Production, generic preview deployments and legacy WeChat data are untouched.
-export function devBindingEnabled(env) {
-  return env.WECHAT_MINI_VERSION === 'trial' &&
-    (env.MYSQL_DB || env.MYSQL_DATABASE) === 'bujiaban_development'
-}
+export { devBindingEnabled }
 
 const identifier = /^[A-Za-z0-9_-]{16,128}$/
 const missing = err => err.code === 'ER_NO_SUCH_TABLE'
@@ -48,7 +44,7 @@ function subjects(env, { openid, unionid }) {
 // Legacy scans can repeat. Require one active profile and at least one
 // owned scan, all byte-identical to the official OpenID. Unclaimed scan
 // events prove nothing. Any different owner or identifier blocks the link.
-async function legacyOwner(db, row, suffix) {
+async function legacyOwner(db, row, suffix, guarded, evidence) {
   const profiles = await db.query(
     'SELECT id,status,SHA2(wx_openid,256) AS exact_hash FROM user WHERE SHA2(LOWER(TRIM(wx_openid)),256)=? LIMIT 2' + suffix,
     [row.open_hash])
@@ -57,6 +53,7 @@ async function legacyOwner(db, row, suffix) {
       +profile.status !== 10 || profile.exact_hash !== row.exact_open_hash) return
   const uid = profile.id
   if (await db.one('SELECT 1 FROM wechat WHERE user_id=? LIMIT 1' + suffix, [uid])) return
+  if (guarded) return evidence && +evidence.user_id === +uid ? uid : undefined
   if (!await db.one('SELECT 1 FROM wx WHERE user_id=? AND SHA2(wx_openid,256)=? LIMIT 1' + suffix,
     [uid,row.exact_open_hash])) return
   if (await db.one(
@@ -70,14 +67,23 @@ async function legacyOwner(db, row, suffix) {
 // A public-account scan can leave a row without creating a user. Treat it as
 // unowned only after an exact match and the same checks as the Identity writer.
 // This is not sufficient evidence for sign-in. No legacy row is ever claimed.
-async function accountHistory(db, { union, exact }, uid = null, lock = false) {
+async function accountHistory(db, env, { subject, union, exact }, uid = null, lock = false) {
   const suffix = lock ? ' FOR UPDATE' : ''
+  const guarded = await usesOwnerGuard(db, env)
+  // Reserved subjects may only revalidate the original, live explicit grant.
+  // A guard can veto a lookup but cannot issue a grant or choose its owner.
+  const guards = guarded ? await db.query(
+    'SELECT user_id,open_hash,exact_open_hash,subject_hash,union_hash FROM wechat_dev_owner_guard ' +
+    'WHERE user_id=? OR subject_hash=? OR union_hash=? LIMIT 2' + suffix, [uid,subject,union]) : []
+  const evidence = guards[0]
+  if (evidence && (guards.length !== 1 || !uid || +evidence.user_id !== +uid ||
+      evidence.subject_hash !== subject || evidence.union_hash !== union)) return 'conflict'
   const owned = uid ? await db.query('SELECT id FROM wechat WHERE user_id=? LIMIT 2' + suffix, [uid]) : []
   // A missing UnionID mapping cannot turn an older, documented owner
   // into a blank account after the official row changes or disappears.
   const absent = async () => {
-    if (owned.length) return 'conflict'
-    if (uid && await db.one(
+    if (owned.length || evidence) return 'conflict'
+    if (!guarded && uid && await db.one(
       'SELECT 1 FROM user u JOIN wx x ON x.user_id=u.id AND x.wx_openid=u.wx_openid WHERE u.id=? LIMIT 1' + suffix,
       [uid])) return 'conflict'
     return 'none'
@@ -95,6 +101,10 @@ async function accountHistory(db, { union, exact }, uid = null, lock = false) {
   if (rows.length !== 1 || !isId(row.id) ||
       row.valid_ids !== 1 || !row.open_hash || row.exact_hash !== exact) return 'conflict'
   const open = row.open_hash
+  if (evidence && (evidence.open_hash !== open || evidence.exact_open_hash !== row.exact_open_hash ||
+      row.user_id === null)) return 'conflict'
+  if (guarded && !evidence && await db.one(
+    'SELECT 1 FROM wechat_dev_owner_guard WHERE open_hash=? LIMIT 1' + suffix, [open])) return 'conflict'
   if (await db.one('SELECT 1 FROM wechat WHERE SHA2(LOWER(TRIM(openid)),256)=? AND id<>? LIMIT 1' + suffix, [open,row.id])) return 'conflict'
   if (row.user_id !== null) {
     if (!isId(row.user_id)) return 'conflict'
@@ -102,15 +112,18 @@ async function accountHistory(db, { union, exact }, uid = null, lock = false) {
       await db.query('SELECT id FROM wechat WHERE user_id=? LIMIT 2' + suffix, [row.user_id])
     if (owners.length !== 1 || owners[0].id !== row.id ||
         !await db.one('SELECT id FROM user WHERE id=? AND status=10' + suffix, [row.user_id])) return 'conflict'
-    const legacyId = await legacyOwner(db, row, suffix)
+    const legacyId = await legacyOwner(db, row, suffix, guarded, evidence)
+    if (evidence && +row.user_id === +uid && !await db.one(
+      'SELECT 1 FROM user WHERE id=? AND SHA2(wx_openid,256)=?' + suffix, [uid,row.exact_open_hash])) return 'conflict'
     if (uid && +uid !== +row.user_id && (!legacyId || +uid !== +legacyId)) return 'conflict'
     // Tie approval to both owners without storing or disclosing either ID.
     // Recheck under lock at submission and again before issuing a later login.
-    const evidence = [row.id,row.user_id,row.exact_open_hash,exact]
-    if (legacyId) evidence.push('legacy',legacyId)
-    return { ownerId: row.user_id, legacyId, ownerProof: digest(JSON.stringify(evidence)) }
+    const proofParts = [row.id,row.user_id,row.exact_open_hash,exact]
+    if (legacyId) proofParts.push('legacy',legacyId)
+    return { ownerId: row.user_id, legacyId, ownerProof: digest(JSON.stringify(proofParts)) }
   }
-  if (owned.length || await db.one('SELECT 1 FROM wx WHERE SHA2(LOWER(TRIM(wx_openid)),256)=? AND user_id IS NOT NULL LIMIT 1' + suffix, [open]) ||
+  if (owned.length || (!guarded && await db.one(
+    'SELECT 1 FROM wx WHERE SHA2(LOWER(TRIM(wx_openid)),256)=? AND user_id IS NOT NULL LIMIT 1' + suffix, [open])) ||
       await db.one('SELECT 1 FROM user WHERE SHA2(LOWER(TRIM(wx_openid)),256)=? LIMIT 1' + suffix, [open])) return 'conflict'
   try {
     if (await db.one('SELECT 1 FROM auth_identities WHERE SHA2(LOWER(TRIM(openid)),256)=? ' +
@@ -148,12 +161,17 @@ export async function devBinding(ctx, identity, previous) {
     if (missing(err)) return
     throw err
   }
-  if (!rows.length) return
+  if (!rows.length) {
+    if (await usesOwnerGuard(ctx.db, ctx.env) && await ctx.db.one(
+      'SELECT 1 FROM wechat_dev_owner_guard WHERE subject_hash=? OR union_hash=? LIMIT 1',
+      [subject.subject, subject.union])) return null
+    return
+  }
   const row = rows[0], uid = +row.user_id
   if (rows.length !== 1 || row.subject_hash !== subject.subject || !isId(uid) ||
       (row.union_hash && row.union_hash !== subject.union) ||
       !await ctx.db.one('SELECT id FROM user WHERE id=? AND status=10', [uid])) return null
-  const history = await accountHistory(ctx.db, subject, uid)
+  const history = await accountHistory(ctx.db, ctx.env, subject, uid)
   if (history === 'conflict' || (history.ownerProof && !row.union_hash) ||
       (previous && previous.ownerProof !== history.ownerProof)) return null
   return { uid, ...subject, ...(history.ownerProof ? { ownerProof: history.ownerProof } : {}) }
@@ -171,7 +189,7 @@ async function register(ctx, record, username, password) {
   const internal = registrationAuthority(ctx)
   const blocked = await throttle(ctx, 'rate_limit:wechat-mini:register:' + ctx.ip, 5, 900)
   if (blocked) return blocked
-  const history = await accountHistory(ctx.db, record)
+  const history = await accountHistory(ctx.db, ctx.env, record)
   if (record.ownerProof || history === 'conflict' || history.ownerProof) reject(ctx)
   const { data, status } = await request(ctx, '/internal/account/mini-dev-register', {
     username, password, subjectHash: record.subject, unionHash: record.union,
@@ -200,7 +218,7 @@ async function register(ctx, record, username, password) {
 // the original browser pairing until the existing three-minute deadline.
 export async function offerAccountChoice(ctx, record, identity, commit) {
   const subject = subjects(ctx.env, identity)
-  const history = subject ? await accountHistory(ctx.db, subject) : 'conflict'
+  const history = subject ? await accountHistory(ctx.db, ctx.env, subject) : 'conflict'
   let reason = subject ? 'history_conflict' : 'invalid_identifier'
   if (history !== 'conflict') {
     try {
@@ -292,7 +310,7 @@ async function link(ctx, record, username, password) {
           (sharedWritePhase(ctx.env) !== 'off' && user.sessionVersion !== await currentVersion(ctx, user.id))) reject(ctx)
       // Report a different account only after rechecking the exact same
       // active owner as at approval. Never return that owner's identity.
-      const history = await accountHistory(db, record, record.ownerProof ? null : user.id, true)
+      const history = await accountHistory(db, ctx.env, record, record.ownerProof ? null : user.id, true)
       if (history === 'conflict' || history.ownerProof !== record.ownerProof) {
         console.info('mini.trial binding_history_conflict')
         reject(ctx)

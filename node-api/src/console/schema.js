@@ -1,3 +1,4 @@
+import { devBindingEnabled } from '../identity/wechat-history.js'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { unsupportedRules } from '../identity/rbac.js'
@@ -72,14 +73,24 @@ async function verify(ctx, applied) {
     "FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND NON_UNIQUE=0 " +
     "GROUP BY TABLE_NAME,INDEX_NAME HAVING COUNT(SUB_PART)=0 AND COUNT(COLUMN_NAME)=COUNT(*)")
   const uniqueKeys = new Set(indexes.map(row => row.TABLE_NAME + '.' + row.cols))
+  const retired = devBindingEnabled(ctx.env || {}) && !fields.has('wx.id') && fields.has('wechat_dev_owner_guard.user_id')
+  const check = ({ table, columns, unique }) => {
+    for (const key of unique) {
+      if (!uniqueKeys.has(table + '.' + key)) throw new Error('Missing unique key ' + table + '.' + key)
+    }
+    for (const column of columns) {
+      if (!fields.has(table + '.' + column)) throw new Error('Missing InnoDB column ' + table + '.' + column)
+    }
+  }
   for (const { tables } of applied) {
-    for (const { table, columns, unique } of tables) {
-      for (const key of unique) {
-        if (!uniqueKeys.has(table + '.' + key)) throw new Error('Missing unique key ' + table + '.' + key)
+    for (const spec of tables) {
+      if (spec.table !== 'wx' || !retired) {
+        check(spec)
+        continue
       }
-      for (const column of columns) {
-        if (!fields.has(table + '.' + column)) throw new Error('Missing InnoDB column ' + table + '.' + column)
-      }
+      const columns = ['user_id','open_hash','exact_open_hash','subject_hash','union_hash']
+      check({ table: 'wechat_dev_owner_guard', columns, unique: columns })
+      for (const table of ['wx_archive_pre_retire','wx_snapshot_pre_retire']) check({ ...spec, table })
     }
   }
   const names = new Set((await db.query('SELECT name FROM auth_item WHERE type=1')).map(row => row.name))

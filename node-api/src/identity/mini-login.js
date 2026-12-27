@@ -1,3 +1,4 @@
+import { usesOwnerGuard } from './wechat-history.js'
 import { randomBytes, randomInt } from 'node:crypto'
 import { currentVersion, issue, userFromToken } from './auth.js'
 import { digest, enabled, isId, randomKey, secretMatches, throttle } from './common.js'
@@ -91,8 +92,10 @@ async function resolveBinding(ctx, { unionid, bindingId, fingerprint }) {
   if (rows.length !== 1 || !isId(row.id) || !row.openid?.trim() || !row.unionid?.trim()) return
   const mark = digest(JSON.stringify([row.openid, row.unionid, row.user_id]))
   if (byId ? mark !== fingerprint : row.unionid !== unionid) return
+  const guarded = await usesOwnerGuard(ctx.db, ctx.env)
   let uid = row.user_id
   if (uid == null) {
+    if (guarded) return
     // Optional one-generation bridge. An unbound official-account scan by
     // itself is never proof of account ownership. Require independent records.
     const official = ctx.env.WECHAT_MINI_LEGACY_OFFICIAL_APP_ID
@@ -117,7 +120,9 @@ async function resolveBinding(ctx, { unionid, bindingId, fingerprint }) {
   const user = await ctx.db.one(
     'SELECT u.id FROM user u WHERE u.id=? AND u.status=10 ' +
     'AND NOT EXISTS (SELECT 1 FROM wechat WHERE user_id=u.id AND id<>?) ' +
-    'AND NOT EXISTS (SELECT 1 FROM wx WHERE wx_openid=? AND user_id<>u.id) ' +
+    (guarded
+      ? 'AND NOT EXISTS (SELECT 1 FROM wechat_dev_owner_guard WHERE open_hash=SHA2(LOWER(TRIM(?)),256)) '
+      : 'AND NOT EXISTS (SELECT 1 FROM wx WHERE wx_openid=? AND user_id<>u.id) ') +
     'AND NOT EXISTS (SELECT 1 FROM user WHERE wx_openid=? AND id<>u.id)',
     [uid, row.id, row.openid, row.openid])
   if (user) return { uid: +user.id, bindingId: row.id, fingerprint: mark }
