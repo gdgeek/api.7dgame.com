@@ -35,3 +35,5 @@ tmp/
 
 node_modules
 .idea/
+
+!node-api/db/optional-mini-dev-binding.sql

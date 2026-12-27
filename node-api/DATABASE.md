@@ -49,3 +49,11 @@ node src/console/index.js task51-migrate/plan --db=task51CoordinatorDb
 Task51 保持独立。先核对连接指向预期的协调库及其 `migration` 表。只有确认计划精确包含一项、具备触发器所需权限后，才运行 `node src/console/index.js task51-migrate/up 1 --db=task51CoordinatorDb --interactive=0` 并再次检查计划。别名沿用旧命令参数，实际连接使用当前进程的 MySQL 环境。启用二进制日志时，普通单库用户创建触发器可能收到 MySQL 1419，请由数据库管理员处理。
 
 离线运行 `node --test test/schema.test.js`。本机已有官方 `mysql:8.4` 镜像时，可运行 `XRUGC_SCHEMA_DOCKER_TEST=1 node --test test/schema.test.js`。集成测试只使用自己创建的临时容器，随机凭据，端口只绑定回环地址，禁用镜像拉取，结束后删除容器。为验证 Task51 触发器，仅该临时实例关闭二进制日志。
+
+## 微信小程序开发站主动绑定
+
+仅限开发站体验版。这里的独立表只存用户 ID、网站小程序身份摘要、可选 UnionID 摘要和创建时间。它不替代公众号绑定，不加入通用基线。运行前先在临时 MySQL 上运行 `XRUGC_MINI_DOCKER_TEST=1 node --test test/mini-login-integration.test.js`，核对开发库的 user.id 为有符号 INT、InnoDB，并确认该表不存在。开发 Identity 的原生注册写入方与主 API 须指向同一个开发库，双方对专用表需要 SELECT、INSERT 权限。
+
+在一台开发 API 的工作目录执行一次 `node src/console/mini-dev-binding.js --confirm=bujiaban_development`。它同时校验运行开关、体验版本、配置库名和实际库名，仅创建 wechat_mini_dev_binding。普通启动不会执行建表。若同名表存在或权限不足，先检查现有定义和权限，不覆盖也不初始化数据库。
+
+网页与手机均须选择同一操作，原账号通过密码登录验证，新账号由 Identity 在单笔事务中创建并绑定。扫码登录本身不会建号。关闭微信小程序登录开关可暂停该入口。回退镜像可保留专用表，不影响原有公众号数据。如需撤销关联，请按账号归属核验和正常会话撤销流程处理。

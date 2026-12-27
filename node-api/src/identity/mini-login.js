@@ -2,6 +2,7 @@ import { randomBytes, randomInt } from 'node:crypto'
 import { currentVersion, issue, userFromToken } from './auth.js'
 import { digest, enabled, isId, randomKey, secretMatches, throttle } from './common.js'
 import { accountSecret, providerAuth, sharedWritePhase, useIdentity } from './provider.js'
+import { approveBinding, bindingRequest, devBinding, devBindingEnabled, finishBinding } from './mini-dev-binding.js'
 import { createMiniWechatClient } from './mini-wechat-client.js'
 
 const lifetime = 180
@@ -56,16 +57,17 @@ async function storage(ctx, operation) {
   try { return await operation() } catch { ctx.error(503, 'Login storage temporarily unavailable.') }
 }
 
-async function start(ctx, origin) {
+async function start(ctx, origin, bind) {
   const denied = await throttle(ctx, 'rate_limit:wechat-mini:start:' + digest(ctx.ip), 60, 60)
   if (denied) return denied
+  const purpose = bind ? await bindingRequest(ctx) : undefined
   // Never overlap the AR device admin's unprefixed 32-character tickets.
   const scene = scenePrefix(ctx.env) + randomBytes(15).toString('hex')
   const browserKey = randomKey(32)
   const checkNumber = String(randomInt(1_000_000)).padStart(6, '0')
   let image
   try { image = await client(ctx).image(scene) } catch { ctx.error(503, '小程序码暂时不可用') }
-  const record = { origin, browser: digest(browserKey), checkNumber, status: 'pending' }
+  const record = { origin, ...purpose, browser: digest(browserKey), checkNumber, status: 'pending' }
   const ok = await storage(ctx, () => ctx.redis.set(keyFor(ctx.env, scene), JSON.stringify(record), 'EX', lifetime, 'NX'))
   if (!ok) ctx.error(503, '请重新获取小程序码')
   return { scene, browserKey, checkNumber, image, expiresIn: lifetime }
@@ -130,6 +132,7 @@ async function inspect(ctx, key, record, commit) {
   const ttl = await storage(ctx, () => ctx.redis.pttl(key))
   if (ttl <= 0) return expired
   return {
+    ...(record.purpose === 'bind' ? { purpose: 'bind', accountHint: record.accountHint, ...(record.register ? { register: true } : {}) } : {}),
     status: 'scanned', site: new URL(record.origin).host, checkNumber: record.checkNumber,
     expiresIn: Math.ceil(ttl / 1000), phoneKey,
   }
@@ -143,6 +146,7 @@ async function confirm(ctx, key, record, commit) {
     if (code !== undefined) ctx.error(400, '取消登录无需微信凭证')
     return await commit({ ...record, status: 'cancelled' }) ? { status: 'cancelled' } : expired
   }
+  if (ctx.body.purpose !== record.purpose || ctx.body.register !== record.register) ctx.error(400, '请使用新版小程序确认操作')
   if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(code)) ctx.error(400, '无效的微信登录凭证')
   const denied = await throttle(ctx, 'rate_limit:wechat-mini:confirm:' + key, 5, 180)
   if (denied) return denied
@@ -151,9 +155,12 @@ async function confirm(ctx, key, record, commit) {
     if (err.code === 'WECHAT_CODE_REJECTED') ctx.error(400, '微信登录凭证已失效，请重试')
     ctx.error(503, '微信登录暂时不可用')
   }
+  if (record.purpose === 'bind') return approveBinding(ctx, key, record, identity, commit)
   const unionid = identity.unionid
-  const binding = typeof unionid === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(unionid)
-    ? await resolveBinding(ctx, { unionid }) : null
+  let binding = devBindingEnabled(ctx.env) ? await devBinding(ctx, identity) : undefined
+  if (binding === undefined && typeof unionid === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(unionid)) {
+    binding = await resolveBinding(ctx, { unionid })
+  }
   const status = binding ? 'confirmed' : 'fallback'
   const sessionVersion = binding && sharedWritePhase(ctx.env) !== 'off' ? await currentVersion(ctx, binding.uid) : undefined
   if (!await commit({ ...record, ...binding, status, sessionVersion })) return expired
@@ -178,7 +185,9 @@ async function handle(ctx, action) {
   ctx.header('Cache-Control', 'no-store, private')
   ctx.format = 'json'
   if (!miniLoginEnabled(ctx.env)) ctx.error(403, '小程序登录未启用')
-  const web = ['start', 'poll', 'cancel'].includes(action)
+  const bind = action === 'bind-start' || action === 'bind-finish'
+  if (bind && !devBindingEnabled(ctx.env)) ctx.error(403, '开发站未启用微信绑定')
+  const web = bind || ['start', 'poll', 'cancel'].includes(action)
   const origin = ctx.req.headers.origin
   const local = ctx.env.DEPLOYMENT_MODE === 'local' && origin === 'http://localhost:3001'
   const allowed = preview(ctx.env) ? origin === trialOrigin : webOrigins.has(origin) || local
@@ -186,7 +195,7 @@ async function handle(ctx, action) {
   if (ctx.req.url.includes('?') || !ctx.body || typeof ctx.body !== 'object' || Array.isArray(ctx.body)) {
     ctx.error(400, '请使用 JSON 请求正文')
   }
-  if (action === 'start') return start(ctx, origin)
+  if (action === 'start' || action === 'bind-start') return start(ctx, origin, bind)
   const { scene, browserKey } = ctx.body
   if (typeof scene !== 'string' || !scene.startsWith(scenePrefix(ctx.env)) || !/^[wt]_[a-f0-9]{30}$/.test(scene)) {
     ctx.error(400, '小程序码格式错误')
@@ -195,10 +204,12 @@ async function handle(ctx, action) {
   const raw = await storage(ctx, () => ctx.redis.get(key))
   if (!raw) return expired
   const record = JSON.parse(raw)
+  if ((record.purpose === 'bind' || record.subject) && !devBindingEnabled(ctx.env)) return expired
   const commit = next => storage(ctx, () => ctx.redis.eval(transition, 1, key, raw, next ? JSON.stringify(next) : ''))
   if (action === 'inspect') return inspect(ctx, key, record, commit)
   if (action === 'confirm') return confirm(ctx, key, record, commit)
   if (record.origin !== origin || typeof browserKey !== 'string' || !secretMatches(digest(browserKey), record.browser)) return expired
+  if (action === 'bind-finish') return finishBinding(ctx, key, record, commit)
   if (action === 'cancel') {
     // Between the read and delete a phone can scan and then decide. Retry only
     // on these two possible transitions, always checking the browser binding.
@@ -210,17 +221,17 @@ async function handle(ctx, action) {
     }
     return expired
   }
-  if (record.status === 'pending' || record.status === 'scanned') return { status: record.status }
+  if (record.status === 'pending' || record.status === 'scanned' || record.status === 'binding') return { status: record.status }
   if (!await commit()) return expired
   if (record.status === 'cancelled') return { status: 'cancelled' }
   if (record.status !== 'confirmed') return fallback
   // Check binding, status and revocation again at the actual session handoff.
-  const binding = await resolveBinding(ctx, record)
+  const binding = record.subject ? await devBinding(ctx, null, record) : await resolveBinding(ctx, record)
   if (!binding || binding.uid !== record.uid) return fallback
   if (sharedWritePhase(ctx.env) !== 'off' && record.sessionVersion !== await currentVersion(ctx, binding.uid)) return fallback
   const token = await sessionToken(ctx, binding.uid, record.sessionVersion)
   return { status: 'confirmed', token }
 }
 
-export const miniLoginRoutes = Object.fromEntries(['start', 'inspect', 'confirm', 'poll', 'cancel'].map(action =>
+export const miniLoginRoutes = Object.fromEntries(['start', 'inspect', 'confirm', 'poll', 'cancel', 'bind-start', 'bind-finish'].map(action =>
   ['v1/wechat/mini/' + action, ctx => handle(ctx, action)]))

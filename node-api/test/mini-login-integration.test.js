@@ -8,8 +8,10 @@ import { createRequire, Module } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
-import { decodeJwt } from 'jose'
+import { createServer } from 'node:http'
+import { decodeJwt, SignJWT } from 'jose'
 import { application } from '../src/app.js'
+import { hashPassword, digest } from '../src/identity/common.js'
 import { connect } from '../src/database.js'
 import { databasePlan } from '../src/console/schema.js'
 
@@ -88,7 +90,7 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
     servers.push(server)
     server.listen(0,'127.0.0.1')
     await once(server,'listening')
-    return async (action,body = {}) => {
+    return async (action,body = {}, expected = 200) => {
       const res = await fetch('http://127.0.0.1:' + server.address().port + '/v1/wechat/mini/' + action, {
         method:'POST', headers:{
           ...['inspect', 'confirm'].includes(action) ? {} : { origin: env.WECHAT_MINI_VERSION === 'trial' ? 'https://d.dev.xrugc.com' : 'https://bujiaban.com' },
@@ -96,7 +98,7 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
         }, body:JSON.stringify(body),
       })
       const data = await res.json()
-      assert.equal(res.status, 200, data.message)
+      assert.equal(res.status, expected, action + ': ' + data.message)
       return data
     }
   }
@@ -162,6 +164,144 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
   assert.equal(await redis.llen('refresh_token'), initialSessions + 2)
   assert.equal((await db.one('SELECT COUNT(*) n FROM user')).n,3)
   assert.equal((await db.one('SELECT COUNT(*) n FROM wechat WHERE user_id IS NULL')).n,1)
+
+  await t.test('a separate trial grant requires an explicit phone action and the existing password', async () => {
+    // The db pool above is pinned to the disposable fixture, never an environment database.
+    const username = 'fixture44', password = randomBytes(20).toString('hex')
+    const openid = 'explicit-mini-openid-111111'
+    const newUnion = 'explicit-mini-union-22222'
+    const identity = { openid, unionid: newUnion }
+    miniWechatClient.identity = async () => identity
+    await b0('bind-start', { username }, 403)
+    env.WECHAT_MINI_VERSION = 'trial'
+    await b0('bind-start', { username }, 403)
+    env.MYSQL_DB = 'bujiaban_development'
+    await b0('bind-start', { username }, 403)
+    await db.query(await readFile(new URL('../db/optional-mini-dev-binding.sql', import.meta.url), 'utf8'))
+    await db.query('CREATE TABLE auth_item(name varchar(64),type int)')
+    await db.query('CREATE TABLE auth_assignment(user_id varchar(64),item_name varchar(64))')
+    env.JWT_PUB_KEY = join(directory, 'public.pem')
+    await writeFile(env.JWT_PUB_KEY, pair.publicKey.export({ type:'spki', format:'pem' }))
+    await db.query('UPDATE user SET username=?,password_hash=? WHERE id=44',[username,await hashPassword(password)])
+    const consent = async (overrides = {}) => {
+      const { scene, browserKey, checkNumber } = await b0('bind-start', { username })
+      const browser = { scene, browserKey }
+      const review = await b1('inspect', { scene })
+      assert.equal(review.purpose,'bind')
+      assert.equal(review.accountHint,'f***4')
+      const phone = { scene, phoneKey:review.phoneKey, checkNumber, approved:true, code:'fixture-code' }
+      await b0('confirm', phone, 400)
+      const approved = await b1('confirm', { ...phone, purpose:'bind' })
+      assert.equal(approved.status,'binding')
+      assert.match(approved.bindingCode,/^\d{6}$/)
+      assert.notEqual(approved.bindingCode,checkNumber)
+      assert.deepEqual(await b0('poll', browser),{ status:'binding' })
+      return { ...browser, username, password, bindingCode:approved.bindingCode, approved:true, ...overrides }
+    }
+    const count = async () => (await db.one('SELECT COUNT(*) n FROM wechat_mini_dev_binding')).n
+    const wrong = await consent({ password:'invalid' })
+    await b0('bind-finish',wrong,400)
+    assert.equal((await b0('bind-finish',{ ...wrong, password })).status,'expired')
+    const switched = await consent({ register:true })
+    await b1('bind-finish',switched,409)
+    const declined = await consent({ approved:false })
+    await b1('bind-finish',declined,409)
+    const wrongCode = await consent()
+    wrongCode.bindingCode = String((+wrongCode.bindingCode + 1)%1000000).padStart(6,'0')
+    await b0('bind-finish',wrongCode,409)
+    const abandoned = await consent()
+    await b0('cancel',{ scene:abandoned.scene, browserKey:abandoned.browserKey })
+    assert.equal((await b1('bind-finish',abandoned)).status,'expired')
+    assert.equal(await count(),0)
+    identity.unionid = direct
+    await b0('bind-finish',await consent(),409)
+    identity.unionid = newUnion
+    const finish = await consent()
+    const done = await Promise.all([b0('bind-finish',finish),b1('bind-finish',finish)])
+    assert.deepEqual(done.map(x=>x.status).sort(),['confirmed','expired'])
+    assert.equal(decodeJwt(done.find(x=>x.token).token.accessToken).uid,44)
+    assert.equal(await count(),1)
+    await b1('bind-finish', await consent(),409)
+    assert.equal(await count(),1)
+    const attempt = async () => {
+      const {scene,browserKey,checkNumber} = await b1('start')
+      const {phoneKey} = await b0('inspect',{scene})
+      await b1('confirm',{scene,phoneKey,checkNumber,approved:true,code:'fixture-login'})
+      return b0('poll',{scene,browserKey})
+    }
+    assert.equal(decodeJwt((await attempt()).token.accessToken).uid,44)
+    identity.openid = 'different-mini-openid-99999'
+    assert.equal((await attempt()).status,'fallback')
+    identity.openid = openid
+    await db.query('UPDATE user SET status=0 WHERE id=44')
+    assert.equal((await attempt()).status,'fallback')
+    assert.equal((await db.one('SELECT COUNT(*) n FROM wechat')).n,2)
+  })
+
+  await t.test('only the explicitly authorized registration reaches the Identity account writer', async () => {
+    Object.assign(env, {
+      AUTH_PROVIDER:'identity', IDENTITY_SHARED_WRITE_PHASE:'access',
+      IDENTITY_IAM_INTERNAL_API_TOKEN:'fixture-accounts', IDENTITY_TOKEN_ISSUANCE_INTERNAL_API_TOKEN:'fixture-session',
+      IDENTITY_ACCOUNT_INTERNAL_TOKEN:'fixture-legacy',
+    })
+    const username = 'fixtureNew', password = randomBytes(22).toString('hex')
+    const identity = { openid:'fixture-new-identity-111111', unionid:'fixture-new-union-222222' }
+    miniWechatClient.identity = async () => identity
+    const requests = []
+    // The actual native transaction is separately tested by identity-service.
+    const authority = createServer(async (req,res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const input = JSON.parse(body)
+      requests.push({ path:req.url, internal:req.headers['x-identity-internal-token'], input })
+      const send = (status, payload) => res.writeHead(status,{'Content-Type':'application/json'}).end(JSON.stringify(payload))
+      if (req.url === '/internal/account/mini-dev-register') {
+        if (requests.length === 1) return send(409,{ code:'CONFLICT' })
+        await db.query('INSERT INTO user(id,username) VALUES(45,?)',[username])
+        await db.query('INSERT INTO wechat_mini_dev_binding(user_id,subject_hash,union_hash) VALUES(45,?,?)',
+          [input.subjectHash,input.unionHash])
+      } else if (req.url !== '/internal/auth/issue-user-token') return send(404,{})
+      const accessToken = await new SignJWT({ uid:45, session_version:0 }).setSubject('45')
+        .setProtectedHeader({alg:'ES256'}).setIssuedAt().setExpirationTime('5m').sign(pair.privateKey)
+      return send(200,{ success:true,uid:45,token:{ accessToken, refreshToken:'fixture-only',expires:'2030-01-01' } })
+    })
+    servers.push(authority)
+    authority.listen(0,'127.0.0.1')
+    await once(authority,'listening')
+    env.IDENTITY_AUTH_BASE_URL = 'http://127.0.0.1:' + authority.address().port
+    const setup = async () => {
+      const { scene,browserKey,checkNumber } = await b0('bind-start',{ username,register:true })
+      const review = await b1('inspect',{scene})
+      assert.deepEqual([review.purpose,review.register,review.accountHint],['bind',true,'f***w'])
+      const approve = {scene,phoneKey:review.phoneKey,checkNumber,code:'fixture-register',approved:true,purpose:'bind'}
+      await b0('confirm', approve, 400)
+      const { bindingCode } = await b1('confirm',{...approve,register:true})
+      assert.match(bindingCode,/^\d{6}$/)
+      assert.deepEqual(await b0('poll',{ scene,browserKey }),{ status:'binding' })
+      return { scene,browserKey,username,password,bindingCode,approved:true,register:true }
+    }
+    await b0('bind-finish',{ ...await setup(), register:undefined },409)
+    await b1('bind-finish',{ ...await setup(), username:'otherFixture' },409)
+    assert.equal(requests.length,0)
+    const conflict = await setup()
+    await b0('bind-finish',conflict,409)
+    assert.deepEqual(await b1('bind-finish',conflict),{ status:'expired' })
+    assert.equal(requests.length,1)
+    const success = await setup()
+    const result = await b1('bind-finish',success)
+    assert.equal(decodeJwt(result.token.accessToken).uid,45)
+    assert.equal(requests.length,2)
+    assert.deepEqual(requests[1],{ path:'/internal/account/mini-dev-register',internal:'fixture-accounts',
+      input:{ username,password,subjectHash:digest(JSON.stringify([env.WECHAT_MINI_APP_ID,identity.openid])),
+        unionHash:digest(identity.unionid.toLowerCase()) } })
+    const {scene,browserKey,checkNumber} = await b0('start')
+    const {phoneKey} = await b1('inspect',{scene})
+    await b0('confirm',{scene,phoneKey,checkNumber,approved:true,code:'fixture-signin'})
+    assert.equal(decodeJwt((await b1('poll',{scene,browserKey})).token.accessToken).uid,45)
+    assert.equal(requests[2].path,'/internal/auth/issue-user-token')
+    assert.equal(requests[2].internal,'fixture-session')
+    assert.equal(requests[2].input.legacyUserId,45)
+  })
 })
 
 // Optional sibling-project check. Replace only uni-app's platform bridge. All

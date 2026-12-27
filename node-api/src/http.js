@@ -187,7 +187,8 @@ export async function readBody(ctx) {
   const control = ctx.route.startsWith('v1/task51-stage-b/')
   const mini = ctx.route.startsWith('v1/wechat/mini/')
   if (mini) ctx.header('Cache-Control', 'no-store, private')
-  const limit = mini ? 2048 : control ? 16384 : 200 * 1024 * 1024
+  const miniLimit = ctx.route === 'v1/wechat/mini/bind-finish' ? 8192 : 2048
+  const limit = mini ? miniLimit : control ? 16384 : 200 * 1024 * 1024
   if (+req.headers['content-length'] > limit) error(413)
   const type = req.headers['content-type']?.split(';')[0].toLowerCase().trim()
   if (mini && type !== 'application/json') error(415, 'Expected application/json.')

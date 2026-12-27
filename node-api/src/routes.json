@@ -77,6 +77,8 @@
     "POST v1/wechat/register": "v1/wechat/register",
     "POST v1/wechat/login": "v1/wechat/login",
     "POST v1/wechat/mini/start": "v1/wechat/mini/start",
+    "POST v1/wechat/mini/bind-start": "v1/wechat/mini/bind-start",
+    "POST v1/wechat/mini/bind-finish": "v1/wechat/mini/bind-finish",
     "POST v1/wechat/mini/inspect": "v1/wechat/mini/inspect",
     "POST v1/wechat/mini/confirm": "v1/wechat/mini/confirm",
     "POST v1/wechat/mini/poll": "v1/wechat/mini/poll",
