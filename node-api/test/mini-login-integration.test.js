@@ -481,9 +481,29 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
       }
       await b0('bind-finish',wrong,401)
       const sent = requests.length
-      await b1('bind-finish',duplicate,429)
+      const limited = await b1('bind-finish',duplicate,429)
+      assert.equal(limited.error.code,'RATE_LIMIT_EXCEEDED')
+      assert.ok(limited.error.retry_after > 0 && limited.error.retry_after <= 180)
+      assert.deepEqual(await b0('poll',grant),unbound)
+      await b0('bind-finish',wrong,429)
       assert.equal(requests.length,sent)
       assert.deepEqual(await counts(),before)
+    })
+
+    await t.test('a busy password window leaves the approved scan intact without calling Identity',async () => {
+      await Promise.all([a.redis.select(4), b.redis.select(4)])
+      const grant = await approve('busy-window')
+      const key = 'rate_limit:login:127.0.0.1'
+      const now = Date.now()
+      for (let i=0;i<5;i++) await redis.zadd(key,now-850000,String(i))
+      const sent = requests.length
+      const limited = await b1('bind-finish',{...grant,...existing},429)
+      assert.ok(limited.error.retry_after > 0 && limited.error.retry_after <= 60)
+      assert.equal(requests.length,sent)
+      assert.equal(await redis.zcard(key),5)
+      assert.deepEqual(await b0('poll',grant),unbound)
+      await b0('cancel',grant)
+      assert.deepEqual(await b1('poll',grant),expired)
     })
 
     await t.test('a conflicting older wx row requires both the exact official owner and their original password', async () => {
@@ -516,7 +536,8 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
       await db.query('DELETE FROM wechat_mini_dev_binding WHERE user_id=42')
       const renamed = await verifyOwner()
       await db.query("UPDATE wechat SET openid='Official' WHERE openid='official'")
-      await b0('bind-finish',{...renamed,...owner},409)
+      const changedIdentity = await b0('bind-finish',{...renamed,...owner},409)
+      assert.equal(changedIdentity.error,undefined)
       await b1('cancel',renamed)
       await db.query("UPDATE wechat SET openid='official' WHERE openid='Official'")
       const changed = await verifyOwner()
@@ -532,12 +553,19 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
       const count = requests.length
       await b1('bind-finish',{...grant,...fresh,register:true},409)
       assert.equal(requests.length,count)
-      await b0('bind-finish',{...grant,...unrelated},409)
+      const key = 'rate_limit:login:127.0.0.1'
+      await redis.zadd(key,Date.now(),'prior-attempt')
+      const mismatch = await b0('bind-finish',{...grant,...unrelated},409)
+      assert.deepEqual(mismatch.error,{code:'MINI_OWNER_MISMATCH'})
+      assert.ok(!JSON.stringify(mismatch).includes(owner.username))
+      assert.deepEqual(await redis.zrange(key,0,-1),['prior-attempt'])
       assert.equal(requests.at(-1).path,'/v1/auth/logout')
       await b1('bind-finish',{...grant,...owner,password:'wrong'},401)
+      assert.equal(await redis.zcard(key),2)
       assert.deepEqual(await counts(),before)
       assert.deepEqual(await b0('poll',grant),{...unbound,existingOnly:true})
-      const result = await b1('bind-finish',{...grant,...owner})
+      const result = await b1('bind-finish',{...grant,...owner,username:owner.username.toLowerCase()})
+      assert.equal(await redis.zcard(key),2)
       assert.equal(decodeJwt(result.token.accessToken).uid,42)
       assert.equal(exchanges,scanCount+1)
       assert.deepEqual(await b0('bind-finish',{...grant,...owner}),expired)

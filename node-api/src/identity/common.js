@@ -92,7 +92,7 @@ local reset = tonumber(first[2])+window
 return {allowed and 1 or 0, count, math.ceil(reset/1000), math.max(1,math.ceil((reset-ms)/1000))}
 `
 
-export async function throttle(ctx, key, limit, seconds) {
+export async function throttle(ctx, key, limit, seconds, member = randomKey(16)) {
   // Yii uses request-scoped InMemoryRateLimiterStorage for the legacy
   // limiter in local PHP. Keep shared Redis as the default. Login codes
   // always use their own atomic limiter, even in compatibility mode.
@@ -105,7 +105,7 @@ export async function throttle(ctx, key, limit, seconds) {
   }
   let result
   try {
-    result = await ctx.redis.eval(consume, 1, key, limit, seconds, randomKey(16))
+    result = await ctx.redis.eval(consume, 1, key, limit, seconds, member)
   } catch {
     ctx.error(503, 'Rate limit service is temporarily unavailable.')
   }

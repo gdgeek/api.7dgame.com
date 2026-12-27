@@ -288,18 +288,25 @@ async function refresh(ctx) {
   return exchangeCode(ctx, key, failure)
 }
 
-function auth(action, handler) {
+function auth(action, handler, passwordFailuresOnly = false) {
   return async ctx => {
     const login = action === 'login'
-    const blocked = await throttle(ctx, 'rate_limit:' + (login ? 'login:' : 'ip:') + ctx.ip, login ? 5 : 100, login ? 900 : 60)
+    const key = 'rate_limit:' + (login ? 'login:' : 'ip:') + ctx.ip
+    const reservation = passwordFailuresOnly ? randomKey(16) : undefined
+    const blocked = await throttle(ctx, key, login ? 5 : 100, login ? 900 : 60, reservation)
     if (blocked) return blocked
     const result = await handler(ctx)
     if (result === null) ctx.error(401, 'Identity provider rejected device authorization.')
-    if (action !== 'logout' && useIdentity(ctx) && sharedWritePhase(ctx.env) !== 'off' &&
+    if (action !== 'logout' && ((useIdentity(ctx) && sharedWritePhase(ctx.env) !== 'off') || reservation) &&
         !await userFromToken(ctx, result.accessToken)) ctx.error(401, 'Account is unavailable.')
+    // The development QR has its own per-scan budget. After a verified
+    // password release only this request's slot, never another login's.
+    if (reservation) await ctx.redis.zrem(key, reservation).catch(() => {})
     return { success: true, message: action, [action === 'logout' ? 'revoked' : 'token']: result }
   }
 }
+
+export const loginForDevBinding = auth('login', login, true)
 
 export const authRoutes = {
   'v1/auth/login': auth('login', login),

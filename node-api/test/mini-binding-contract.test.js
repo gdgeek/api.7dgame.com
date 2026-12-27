@@ -46,6 +46,10 @@ test('binding contract keeps the phone code separate from the browser status and
   assert.equal(state('poll', 'binding').properties.bindingCode, undefined)
   assert.deepEqual(state('bind-finish', 'confirmed'), state('poll', 'confirmed'))
   assert.ok(state('bind-finish', 'expired'))
+  const errors = post('bind-finish').responses
+  assert.deepEqual(errors[409].content['application/json'].schema.properties.error.properties.code.enum,['MINI_OWNER_MISMATCH'])
+  assert.equal(errors[429].headers['Retry-After'].schema.minimum,1)
+  assert.equal(errors[429].content['application/json'].schema.properties.error.properties.retry_after.minimum,1)
 })
 
 test('one-scan login has distinct desktop and phone consent and an unbound handoff', () => {

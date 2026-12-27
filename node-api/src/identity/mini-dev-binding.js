@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto'
-import { authRoutes, currentVersion, userFromToken } from './auth.js'
+import { authRoutes, currentVersion, loginForDevBinding, userFromToken } from './auth.js'
 import { digest, isId, secretMatches, throttle } from './common.js'
 import { iamSecret, request, sharedWritePhase, useIdentity } from './provider.js'
 
@@ -206,8 +206,13 @@ async function submitChoice(ctx, key, record, commit) {
   let retry = false
   try {
     const limited = await throttle(ctx, 'rate_limit:wechat-mini:choice:' + key, 5, 180)
-    if (limited) return limited
-    return signup ? await register(ctx, record, username, password) : await link(ctx, record, username, password)
+    const result = limited || (signup
+      ? await register(ctx, record, username, password)
+      : await link(ctx, record, username, password))
+    // Only pre-write limiters return this envelope. Keep the original
+    // deadline and both rate windows intact when the request was refused.
+    retry = result?.error?.code === 'RATE_LIMIT_EXCEEDED'
+    return result
   } catch (err) {
     retry = [400, 401, 409].includes(err.status)
     if (!signup && [400, 401].includes(err.status)) ctx.error(401, '账号或密码不正确')
@@ -237,21 +242,31 @@ export async function finishBinding(ctx, key, record, commit) {
 async function link(ctx, record, username, password) {
   // Use the existing login handler with its shared rate limit and authoritative
   // Identity provider. Never send any of the mini-program proofs to Identity.
-  const result = await authRoutes['v1/auth/login']({ ...ctx, body: { username, password } })
+  const login = record.linkOnMiss && devBindingEnabled(ctx.env) ? loginForDevBinding : authRoutes['v1/auth/login']
+  const result = await login({ ...ctx, body: { username, password } })
   const token = result?.token
   if (!token) return result // throttled
   try {
     const user = await userFromToken(ctx, token.accessToken)
-    if (!user || user.authContext || +user.status !== 10 || user.username !== username ||
-      !token.refreshToken || !token.expires) reject(ctx)
+    if (!user || user.authContext || +user.status !== 10 || !user.username ||
+        (!record.linkOnMiss && user.username !== username) || !token.refreshToken || !token.expires) reject(ctx)
     await ctx.db.transaction(async db => {
-      const row = await db.one('SELECT username,status FROM user WHERE id=? FOR UPDATE', [user.id])
-      if (!row || +row.status !== 10 || row.username !== username ||
+      // Use the same name comparison as password login. Also require the
+      // verified ID and exact, unchanged stored name inside the transaction.
+      const row = await db.one('SELECT username,status FROM user WHERE id=? AND username=? FOR UPDATE', [user.id, username])
+      if (!row || +row.status !== 10 || row.username !== user.username ||
           (sharedWritePhase(ctx.env) !== 'off' && user.sessionVersion !== await currentVersion(ctx, user.id))) reject(ctx)
-      const history = await accountHistory(db, record, user.id, true)
-      // Both upgrades to an owned record and downgrades to an unclaimed
-      // scan are invalid. Only the original account at approval may link.
-      if (history === 'conflict' || history.ownerProof !== record.ownerProof) reject(ctx)
+      // Report a different account only after rechecking the exact same
+      // active owner as at approval. Never return that owner's identity.
+      const history = await accountHistory(db, record, record.ownerProof ? null : user.id, true)
+      if (history === 'conflict' || history.ownerProof !== record.ownerProof) {
+        console.info('mini.trial binding_history_conflict')
+        reject(ctx)
+      }
+      if (record.ownerProof && +history.ownerId !== +user.id) {
+        console.info('mini.trial owner_mismatch')
+        ctx.error(409, '请使用此微信原关联的开发站账号。', { error: { code: 'MINI_OWNER_MISMATCH' } })
+      }
       // Unique indexes enforce one user per identity across both API nodes.
       // No UPDATE, replacement or write to an existing identity is allowed.
       await db.query('INSERT INTO wechat_mini_dev_binding (user_id,subject_hash,union_hash) VALUES (?,?,?)',
