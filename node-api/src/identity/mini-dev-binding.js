@@ -45,14 +45,44 @@ function subjects(env, { openid, unionid }) {
   }
 }
 
+// Legacy scans can repeat. Require one active profile and at least one
+// owned scan, all byte-identical to the official OpenID. Unclaimed scan
+// events prove nothing. Any different owner or identifier blocks the link.
+async function legacyOwner(db, row, suffix) {
+  const profiles = await db.query(
+    'SELECT id,status,SHA2(wx_openid,256) AS exact_hash FROM user WHERE SHA2(LOWER(TRIM(wx_openid)),256)=? LIMIT 2' + suffix,
+    [row.open_hash])
+  const profile = profiles[0]
+  if (profiles.length !== 1 || !isId(profile.id) || +profile.id === +row.user_id ||
+      +profile.status !== 10 || profile.exact_hash !== row.exact_open_hash) return
+  const uid = profile.id
+  if (await db.one('SELECT 1 FROM wechat WHERE user_id=? LIMIT 1' + suffix, [uid])) return
+  if (!await db.one('SELECT 1 FROM wx WHERE user_id=? AND SHA2(wx_openid,256)=? LIMIT 1' + suffix,
+    [uid,row.exact_open_hash])) return
+  if (await db.one(
+    'SELECT 1 FROM wx WHERE (SHA2(LOWER(TRIM(wx_openid)),256)=? ' +
+    'AND (user_id<>? OR SHA2(wx_openid,256)<>?)) ' +
+    'OR (user_id=? AND SHA2(wx_openid,256)<>?) LIMIT 1' + suffix,
+    [row.open_hash,uid,row.exact_open_hash,uid,row.exact_open_hash])) return
+  return uid
+}
+
 // A public-account scan can leave a row without creating a user. Treat it as
 // unowned only after an exact match and the same checks as the Identity writer.
 // This is not sufficient evidence for sign-in. No legacy row is ever claimed.
 async function accountHistory(db, { union, exact }, uid = null, lock = false) {
   const suffix = lock ? ' FOR UPDATE' : ''
   const owned = uid ? await db.query('SELECT id FROM wechat WHERE user_id=? LIMIT 2' + suffix, [uid]) : []
-  const absent = owned.length ? 'conflict' : 'none'
-  if (!union) return absent
+  // A missing UnionID mapping cannot turn an older, documented owner
+  // into a blank account after the official row changes or disappears.
+  const absent = async () => {
+    if (owned.length) return 'conflict'
+    if (uid && await db.one(
+      'SELECT 1 FROM user u JOIN wx x ON x.user_id=u.id AND x.wx_openid=u.wx_openid WHERE u.id=? LIMIT 1' + suffix,
+      [uid])) return 'conflict'
+    return 'none'
+  }
+  if (!union) return absent()
   const rows = await db.query(
     `SELECT id,user_id,SHA2(unionid,256) AS exact_hash,SHA2(openid,256) AS exact_open_hash,
             SHA2(LOWER(TRIM(openid)),256) AS open_hash,
@@ -60,21 +90,25 @@ async function accountHistory(db, { union, exact }, uid = null, lock = false) {
              AND unionid NOT REGEXP '[[:space:]]') AS valid_ids
        FROM wechat WHERE SHA2(LOWER(TRIM(unionid)),256)=? LIMIT 2` + suffix,
     [union])
-  if (!rows.length) return absent
+  if (!rows.length) return absent()
   const row = rows[0]
   if (rows.length !== 1 || !isId(row.id) ||
       row.valid_ids !== 1 || !row.open_hash || row.exact_hash !== exact) return 'conflict'
   const open = row.open_hash
   if (await db.one('SELECT 1 FROM wechat WHERE SHA2(LOWER(TRIM(openid)),256)=? AND id<>? LIMIT 1' + suffix, [open,row.id])) return 'conflict'
   if (row.user_id !== null) {
-    // A stale wx reference can prevent automatic UnionID sign-in. Only the
-    // exact, active official owner may prove ownership with their password.
-    // Never grant access to a user inferred from an older OpenID reference.
-    if (!isId(row.user_id) || (uid && +uid !== +row.user_id)) return 'conflict'
-    const owners = uid ? owned : await db.query('SELECT id FROM wechat WHERE user_id=? LIMIT 2' + suffix, [row.user_id])
+    if (!isId(row.user_id)) return 'conflict'
+    const owners = uid && +uid === +row.user_id ? owned :
+      await db.query('SELECT id FROM wechat WHERE user_id=? LIMIT 2' + suffix, [row.user_id])
     if (owners.length !== 1 || owners[0].id !== row.id ||
         !await db.one('SELECT id FROM user WHERE id=? AND status=10' + suffix, [row.user_id])) return 'conflict'
-    return { ownerId: row.user_id, ownerProof: digest(JSON.stringify([row.id,row.user_id,row.exact_open_hash,exact])) }
+    const legacyId = await legacyOwner(db, row, suffix)
+    if (uid && +uid !== +row.user_id && (!legacyId || +uid !== +legacyId)) return 'conflict'
+    // Tie approval to both owners without storing or disclosing either ID.
+    // Recheck under lock at submission and again before issuing a later login.
+    const evidence = [row.id,row.user_id,row.exact_open_hash,exact]
+    if (legacyId) evidence.push('legacy',legacyId)
+    return { ownerId: row.user_id, legacyId, ownerProof: digest(JSON.stringify(evidence)) }
   }
   if (owned.length || await db.one('SELECT 1 FROM wx WHERE SHA2(LOWER(TRIM(wx_openid)),256)=? AND user_id IS NOT NULL LIMIT 1' + suffix, [open]) ||
       await db.one('SELECT 1 FROM user WHERE SHA2(LOWER(TRIM(wx_openid)),256)=? LIMIT 1' + suffix, [open])) return 'conflict'
@@ -263,7 +297,9 @@ async function link(ctx, record, username, password) {
         console.info('mini.trial binding_history_conflict')
         reject(ctx)
       }
-      if (record.ownerProof && +history.ownerId !== +user.id) {
+      const verifiedLegacy = record.linkOnMiss === true && devBindingEnabled(ctx.env) &&
+        history.legacyId && +history.legacyId === +user.id
+      if (record.ownerProof && +history.ownerId !== +user.id && !verifiedLegacy) {
         console.info('mini.trial owner_mismatch')
         ctx.error(409, '请使用此微信原关联的开发站账号。', { error: { code: 'MINI_OWNER_MISMATCH' } })
       }

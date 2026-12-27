@@ -714,6 +714,135 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
         assert.deepEqual(await publicRows(),history)
       })
 
+      await t.test('only a password-verified legacy owner with matching wx and user records may choose their older account', async t => {
+        await Promise.all([a.redis.select(5), b.redis.select(5)])
+        t.after(() => Promise.all([a.redis.select(2), b.redis.select(2)]))
+        const code = 'LegacyDualOwner', openid = 'fixture-legacy-official-openid'
+        const fixture = async (name, open = null) => {
+          const credentials = { username:'fixtureDual' + name, password:'Fixture!' + randomBytes(16).toString('hex') }
+          const result = await db.query('INSERT INTO user(username,password_hash,wx_openid,status) VALUES(?,?,?,10)',
+            [credentials.username,await hashPassword(credentials.password),open])
+          return { uid:result.insertId, credentials }
+        }
+        const primary = await fixture('Primary')
+        const legacy = await fixture('Legacy',openid)
+        const other = await fixture('Unrelated')
+        await historical(code,openid,identity(code).unionid,primary.uid)
+        const events = await db.query('INSERT INTO wx(wx_openid,user_id) VALUES (?,?),(?,?),(?,?),(?,?)',
+          [openid,legacy.uid,openid,legacy.uid,openid,legacy.uid,openid,legacy.uid])
+        // Scanning before signing in also leaves a separate, unowned event.
+        await db.query('INSERT INTO wx(wx_openid,user_id) VALUES (?,NULL)',[openid])
+        const version = 6
+        await redis.set('auth:session-version:v1:' + legacy.uid,String(version))
+        const original = await publicRows(), before = await counts()
+        const fallback = { status:'fallback' }
+        const restricted = { ...unbound,existingOnly:true }
+        const review = async () => {
+          const sent = requests.length
+          const {browser,phone} = await start(code)
+          assert.deepEqual(await b0('poll',browser),{status:'scanned'})
+          assert.deepEqual(await b1('confirm',phone),unbound)
+          assert.deepEqual(await b0('poll',browser),restricted)
+          assert.equal(requests.length,sent)
+          return { ...browser,approved:true,linkOnMiss:true }
+        }
+        const legacyOpen = value => db.query('UPDATE user SET wx_openid=? WHERE id=?',[value,legacy.uid])
+        const eventOwner = uid => db.query('UPDATE wx SET user_id=? WHERE id=?',[uid,events.insertId])
+        const noApproval = await start(code,false)
+        assert.deepEqual(await b1('confirm',noApproval.phone),fallback)
+        assert.deepEqual(await b0('poll',noApproval.browser),fallback)
+
+        // Keep one conflicting source in place. Neither a partial match nor
+        // collation equality is enough to claim the older account.
+        const refuseLegacy = async () => {
+          const {browser,phone} = await start(code)
+          const result = await b1('confirm',phone)
+          const state = await b0('poll',browser)
+          if (result.status === 'unbound') {
+            assert.deepEqual(state,restricted)
+            await b1('bind-finish',{...browser,approved:true,linkOnMiss:true,...legacy.credentials},409)
+            await b0('cancel',browser)
+          } else {
+            assert.deepEqual(result,fallback)
+            assert.deepEqual(state,fallback)
+          }
+          assert.deepEqual(await counts(),before)
+        }
+        await legacyOpen(null)
+        await refuseLegacy()
+        await legacyOpen(openid.toUpperCase())
+        await refuseLegacy()
+        await legacyOpen(openid)
+        await db.query('UPDATE wx SET wx_openid=NULL WHERE user_id=?',[legacy.uid])
+        await refuseLegacy()
+        await db.query('UPDATE wx SET wx_openid=? WHERE user_id=?',[openid,legacy.uid])
+        await eventOwner(other.uid)
+        await refuseLegacy()
+        await eventOwner(legacy.uid)
+        await db.query('UPDATE user SET wx_openid=? WHERE id=?',[openid,other.uid])
+        await refuseLegacy()
+        await db.query('UPDATE user SET wx_openid=NULL WHERE id=?',[other.uid])
+        const otherOpen = await db.query('INSERT INTO wx(wx_openid,user_id) VALUES (?,?)',
+          ['another-owned-openid',legacy.uid])
+        await refuseLegacy()
+        await db.query('DELETE FROM wx WHERE id=?',[otherOpen.insertId])
+        const alternate = await db.query('INSERT INTO wechat(openid,unionid,user_id) VALUES(?,?,?)',
+          ['fixture-other-official',identity('LegacyOtherOfficial').unionid,legacy.uid])
+        await refuseLegacy()
+        await db.query('DELETE FROM wechat WHERE id=?',[alternate.insertId])
+
+        // A scan cannot gain the right to link after its evidence changes.
+        const changed = await review()
+        await eventOwner(other.uid)
+        await b0('bind-finish',{...changed,...legacy.credentials},409)
+        await b1('cancel',changed)
+        await eventOwner(legacy.uid)
+        assert.deepEqual(await publicRows(),original)
+        assert.deepEqual(await counts(),before)
+
+        const scanned = exchanges, grant = await review()
+        const sent = requests.length
+        await b1('bind-finish',{...grant,...fresh,username:'fixtureDualSignup',register:true},409)
+        assert.equal(requests.length,sent)
+        await b0('bind-finish',{...grant,...other.credentials},409)
+        assert.equal(requests.at(-1).path,'/v1/auth/logout')
+        await b1('bind-finish',{...grant,...legacy.credentials,password:'wrong'},401)
+        assert.deepEqual(await b0('poll',grant),restricted)
+        assert.deepEqual(await counts(),before)
+        const result = await b1('bind-finish',{...grant,...legacy.credentials})
+        assert.equal(result.status,'confirmed')
+        assert.equal(decodeJwt(result.token.accessToken).uid,legacy.uid)
+        assert.equal(exchanges,scanned+1)
+        assert.deepEqual(await b0('bind-finish',{...grant,...legacy.credentials}),expired)
+        const linked = { ...before,grantsCount:before.grantsCount+1 }
+        assert.deepEqual(await counts(),linked)
+        assert.deepEqual(await publicRows(),original)
+        await checkLogin(code,legacy.uid,version,true)
+
+        // Recheck the two historical sources at session handoff and on every
+        // subsequent scan. Never switch to the newer official owner instead.
+        const pending = await start(code)
+        assert.deepEqual(await b0('confirm',pending.phone),{status:'confirmed'})
+        const issued = requests.length
+        await legacyOpen(null)
+        assert.deepEqual(await b1('poll',pending.browser),fallback)
+        assert.equal(requests.length,issued)
+        await denied(code)
+        await legacyOpen(openid)
+        await eventOwner(other.uid)
+        await denied(code)
+        await eventOwner(legacy.uid)
+        await db.query('UPDATE wechat SET unionid=NULL WHERE openid=?',[openid])
+        await denied(code)
+        await db.query('UPDATE wechat SET unionid=? WHERE openid=?',[identity(code).unionid,openid])
+        await db.query('UPDATE user SET status=0 WHERE id=?',[legacy.uid])
+        await denied(code)
+        await db.query('UPDATE user SET status=10 WHERE id=?',[legacy.uid])
+        await checkLogin(code,legacy.uid,version,true)
+        assert.deepEqual(await publicRows(),original)
+        assert.deepEqual(await counts(),linked)
+      })
+
       await t.test('multiple scan rows never qualify on older schemas without unique indexes',async () => {
         // Last fixture only. The current baseline enforces both keys in MySQL.
         await db.query('ALTER TABLE wechat DROP INDEX openid, DROP INDEX unionid')
