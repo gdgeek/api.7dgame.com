@@ -177,6 +177,9 @@ async function confirm(ctx, key, record, commit) {
   if (binding === undefined && record.linkOnMiss && ctx.body.linkOnMiss === true) {
     return offerAccountChoice(ctx, record, identity, commit)
   }
+  if (record.linkOnMiss && !binding) {
+    console.info(binding === null ? 'mini.trial grant_conflict' : 'mini.trial login_only')
+  }
   const status = binding ? 'confirmed' : 'fallback'
   const sessionVersion = binding && sharedWritePhase(ctx.env) !== 'off' ? await currentVersion(ctx, binding.uid) : undefined
   if (!await commit({ ...record, ...binding, status, sessionVersion })) return expired
@@ -243,14 +246,18 @@ async function handle(ctx, action) {
     }
     return expired
   }
+  if (record.status === 'unbound' && record.ownerProof) return { status: 'unbound', existingOnly: true }
   if (['pending', 'scanned', 'binding', 'unbound'].includes(record.status)) return { status: record.status }
   if (!await commit()) return expired
   if (record.status === 'cancelled') return { status: 'cancelled' }
   if (record.status !== 'confirmed') return fallback
   // Check binding, status and revocation again at the actual session handoff.
   const binding = record.subject ? await devBinding(ctx, null, record) : await resolveBinding(ctx, record)
-  if (!binding || binding.uid !== record.uid) return fallback
-  if (sharedWritePhase(ctx.env) !== 'off' && record.sessionVersion !== await currentVersion(ctx, binding.uid)) return fallback
+  if (!binding || binding.uid !== record.uid ||
+      (sharedWritePhase(ctx.env) !== 'off' && record.sessionVersion !== await currentVersion(ctx, binding.uid))) {
+    if (record.linkOnMiss) console.info('mini.trial recheck_failed')
+    return fallback
+  }
   const token = await sessionToken(ctx, binding.uid, record.sessionVersion)
   return { status: 'confirmed', token }
 }

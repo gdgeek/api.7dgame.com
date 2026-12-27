@@ -406,9 +406,6 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
       const legacy = await start('legacy-phone')
       assert.deepEqual(await b0('confirm',{...legacy.phone,linkOnMiss:undefined}),{ status:'fallback' })
       assert.deepEqual(await b1('poll',legacy.browser),{ status:'fallback' })
-      const collision = await start('collision')
-      assert.deepEqual(await b0('confirm',collision.phone),{ status:'fallback' })
-      assert.deepEqual(await b1('poll',collision.browser),{ status:'fallback' })
       const { browser,phone } = await start('cancelled')
       assert.deepEqual(await b1('confirm',{ ...phone,approved:false,code:undefined,linkOnMiss:undefined }),{ status:'cancelled' })
       assert.deepEqual(await b0('poll',browser),{ status:'cancelled' })
@@ -487,6 +484,57 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
       await b1('bind-finish',duplicate,429)
       assert.equal(requests.length,sent)
       assert.deepEqual(await counts(),before)
+    })
+
+    await t.test('a conflicting older wx row requires both the exact official owner and their original password', async () => {
+      // The same official OpenID is held by wechat user 42 and old wx user 44.
+      // A fresh mini identity must never choose either account automatically.
+      await Promise.all([a.redis.select(3), b.redis.select(3)])
+      const owner = { ...existing, username:'fixtureOfficial' }
+      await db.query('UPDATE user SET username=?,password_hash=? WHERE id=42',
+        [owner.username, await hashPassword(owner.password)])
+      const history = async () => Promise.all([db.query('SELECT * FROM wechat ORDER BY id'),db.query('SELECT * FROM wx ORDER BY id')])
+      const before = await counts(), old = await history()
+      const verifyOwner = async () => {
+        const {browser,phone} = await start('collision')
+        assert.deepEqual(await b0('confirm',phone),unbound)
+        assert.deepEqual(await b1('poll',browser),{ ...unbound,existingOnly:true })
+        assert.deepEqual(await b1('confirm',phone),expired)
+        return { ...browser,approved:true,linkOnMiss:true }
+      }
+      const ordinary = await start('collision',false)
+      assert.deepEqual(await b0('confirm',ordinary.phone),{status:'fallback'})
+      assert.deepEqual(await b1('poll',ordinary.browser),{status:'fallback'})
+      const changed = await verifyOwner()
+      await db.query("UPDATE wechat SET user_id=NULL WHERE openid='official'")
+      await b1('bind-finish',{...changed,...owner},409)
+      const sent = requests.length
+      await b0('bind-finish',{...changed,...fresh,register:true},409)
+      assert.equal(requests.length,sent)
+      await b1('cancel',changed)
+      await db.query("UPDATE wechat SET user_id=42 WHERE openid='official'")
+      const scanCount = exchanges
+      const grant = await verifyOwner()
+      const count = requests.length
+      await b1('bind-finish',{...grant,...fresh,register:true},409)
+      assert.equal(requests.length,count)
+      await b0('bind-finish',{...grant,...existing},409)
+      assert.equal(requests.at(-1).path,'/v1/auth/logout')
+      await b1('bind-finish',{...grant,...owner,password:'wrong'},401)
+      assert.deepEqual(await counts(),before)
+      assert.deepEqual(await b0('poll',grant),{...unbound,existingOnly:true})
+      const result = await b1('bind-finish',{...grant,...owner})
+      assert.equal(decodeJwt(result.token.accessToken).uid,42)
+      assert.equal(exchanges,scanCount+1)
+      assert.deepEqual(await b0('bind-finish',{...grant,...owner}),expired)
+      assert.deepEqual(await counts(),{...before,grantsCount:before.grantsCount+1})
+      await checkLogin('collision',42,0,true)
+      assert.deepEqual(await history(),old)
+      const inFlight = await start('collision')
+      assert.deepEqual(await b0('confirm',inFlight.phone),{status:'confirmed'})
+      await db.query("UPDATE wechat SET user_id=44 WHERE openid='official'")
+      assert.deepEqual(await b1('poll',inFlight.browser),{status:'fallback'})
+      await db.query("UPDATE wechat SET user_id=42 WHERE openid='official'")
     })
 
     await t.test('isolated legacy scan history on the development site', async t => {

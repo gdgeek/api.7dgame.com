@@ -52,7 +52,8 @@ test('one-scan login has distinct desktop and phone consent and an unbound hando
   for (const action of ['start', 'confirm', 'bind-finish']) assert.deepEqual(request(action).properties.linkOnMiss.enum, [true])
   for (const action of ['confirm', 'poll']) {
     const unbound = response(action).oneOf.find(branch => branch.properties.status.enum.includes('unbound'))
-    assert.deepEqual(Object.keys(unbound.properties), ['status'])
+    assert.deepEqual(Object.keys(unbound.properties), action === 'poll' ? ['status','existingOnly'] : ['status'])
+    if (action === 'poll') assert.deepEqual(unbound.properties.existingOnly.enum,[true])
   }
   const allowed = request('confirm').oneOf.find(branch => branch.required?.includes('linkOnMiss'))
   assert.deepEqual(allowed.required, ['code', 'linkOnMiss'])
