@@ -605,6 +605,18 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
         assert.equal(requests.length,sent)
       }
 
+      await t.test('a trial scan signs in the unique official account without a password or a new grant', async () => {
+        const code = 'OfficialOnly'
+        await db.query("INSERT INTO user(id,username,status) VALUES(52,'fixtureOfficialOnly',10)")
+        await historical(code,'unique-official',identity(code).unionid,52)
+        const before = await counts(), history = await publicRows(), sent = requests.length
+        assert.equal(await db.one('SELECT user_id FROM wechat_mini_dev_binding WHERE user_id=52'),null)
+        await checkLogin(code,52,0,true)
+        assert.deepEqual(requests.slice(sent).map(r => r.path),[issue])
+        assert.deepEqual(await counts(),before)
+        assert.deepEqual(await publicRows(),history)
+      })
+
       await t.test('an exact scan alone cannot sign in, but password binding survives both nodes',async () => {
         const code = 'OrphanLink'
         await historical(code)
