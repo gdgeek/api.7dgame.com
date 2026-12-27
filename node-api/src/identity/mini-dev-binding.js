@@ -54,7 +54,8 @@ async function accountHistory(db, { union, exact }, uid = null, lock = false) {
   const absent = owned.length ? 'conflict' : 'none'
   if (!union) return absent
   const rows = await db.query(
-    `SELECT id,user_id,SHA2(unionid,256) AS exact_hash,SHA2(LOWER(TRIM(openid)),256) AS open_hash,
+    `SELECT id,user_id,SHA2(unionid,256) AS exact_hash,SHA2(openid,256) AS exact_open_hash,
+            SHA2(LOWER(TRIM(openid)),256) AS open_hash,
             (CHAR_LENGTH(openid)>0 AND openid NOT REGEXP '[[:space:]]'
              AND unionid NOT REGEXP '[[:space:]]') AS valid_ids
        FROM wechat WHERE SHA2(LOWER(TRIM(unionid)),256)=? LIMIT 2` + suffix,
@@ -73,7 +74,7 @@ async function accountHistory(db, { union, exact }, uid = null, lock = false) {
     const owners = uid ? owned : await db.query('SELECT id FROM wechat WHERE user_id=? LIMIT 2' + suffix, [row.user_id])
     if (owners.length !== 1 || owners[0].id !== row.id ||
         !await db.one('SELECT id FROM user WHERE id=? AND status=10' + suffix, [row.user_id])) return 'conflict'
-    return { ownerProof: digest(JSON.stringify([row.id,row.user_id,open,exact])) }
+    return { ownerId: row.user_id, ownerProof: digest(JSON.stringify([row.id,row.user_id,row.exact_open_hash,exact])) }
   }
   if (owned.length || await db.one('SELECT 1 FROM wx WHERE SHA2(LOWER(TRIM(wx_openid)),256)=? AND user_id IS NOT NULL LIMIT 1' + suffix, [open]) ||
       await db.one('SELECT 1 FROM user WHERE SHA2(LOWER(TRIM(wx_openid)),256)=? LIMIT 1' + suffix, [open])) return 'conflict'
@@ -121,7 +122,7 @@ export async function devBinding(ctx, identity, previous) {
   const history = await accountHistory(ctx.db, subject, uid)
   if (history === 'conflict' || (history.ownerProof && !row.union_hash) ||
       (previous && previous.ownerProof !== history.ownerProof)) return null
-  return { uid, ...subject, ...(history.ownerProof ? history : {}) }
+  return { uid, ...subject, ...(history.ownerProof ? { ownerProof: history.ownerProof } : {}) }
 }
 
 function registrationAuthority(ctx) {
@@ -169,9 +170,15 @@ export async function offerAccountChoice(ctx, record, identity, commit) {
   let reason = subject ? 'history_conflict' : 'invalid_identifier'
   if (history !== 'conflict') {
     try {
-      await ctx.db.query('SELECT user_id,subject_hash,union_hash FROM wechat_mini_dev_binding LIMIT 0')
+      // The target might already have a different mini identity. Do not
+      // request a password when the unique user constraint cannot be met.
+      if (await ctx.db.one('SELECT user_id FROM wechat_mini_dev_binding WHERE user_id=? OR subject_hash=? OR union_hash=? LIMIT 1',
+        [history.ownerId ?? null, subject.subject, subject.union])) {
+        console.info('mini.trial grant_conflict')
+        return { status: await commit({ ...record, status: 'fallback' }) ? 'fallback' : 'expired' }
+      }
       const next = { origin: record.origin, browser: record.browser, linkOnMiss: true, ...subject,
-        ...(history.ownerProof ? history : {}), status: 'unbound' }
+        ...(history.ownerProof ? { ownerProof: history.ownerProof } : {}), status: 'unbound' }
       if (!await commit(next)) return { status: 'expired' }
       console.info(history.ownerProof ? 'mini.trial owner_password' : 'mini.trial account_choice')
       return { status: 'unbound' }

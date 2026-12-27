@@ -491,6 +491,9 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
       // A fresh mini identity must never choose either account automatically.
       await Promise.all([a.redis.select(3), b.redis.select(3)])
       const owner = { ...existing, username:'fixtureOfficial' }
+      const unrelated = { ...existing, username:'fixtureOtherUnbound' }
+      await db.query('INSERT INTO user(id,username,password_hash) VALUES (51,?,?)',
+        [unrelated.username, await hashPassword(unrelated.password)])
       await db.query('UPDATE user SET username=?,password_hash=? WHERE id=42',
         [owner.username, await hashPassword(owner.password)])
       const history = async () => Promise.all([db.query('SELECT * FROM wechat ORDER BY id'),db.query('SELECT * FROM wx ORDER BY id')])
@@ -505,6 +508,17 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
       const ordinary = await start('collision',false)
       assert.deepEqual(await b0('confirm',ordinary.phone),{status:'fallback'})
       assert.deepEqual(await b1('poll',ordinary.browser),{status:'fallback'})
+      await db.query('INSERT INTO wechat_mini_dev_binding(user_id,subject_hash,union_hash) VALUES(42,?,?)',
+        [digest('unrelated-subject'),digest('unrelated-union')])
+      const unavailable = await start('collision')
+      assert.deepEqual(await b0('confirm',unavailable.phone),{status:'fallback'})
+      assert.deepEqual(await b1('poll',unavailable.browser),{status:'fallback'})
+      await db.query('DELETE FROM wechat_mini_dev_binding WHERE user_id=42')
+      const renamed = await verifyOwner()
+      await db.query("UPDATE wechat SET openid='Official' WHERE openid='official'")
+      await b0('bind-finish',{...renamed,...owner},409)
+      await b1('cancel',renamed)
+      await db.query("UPDATE wechat SET openid='official' WHERE openid='Official'")
       const changed = await verifyOwner()
       await db.query("UPDATE wechat SET user_id=NULL WHERE openid='official'")
       await b1('bind-finish',{...changed,...owner},409)
@@ -518,7 +532,7 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
       const count = requests.length
       await b1('bind-finish',{...grant,...fresh,register:true},409)
       assert.equal(requests.length,count)
-      await b0('bind-finish',{...grant,...existing},409)
+      await b0('bind-finish',{...grant,...unrelated},409)
       assert.equal(requests.at(-1).path,'/v1/auth/logout')
       await b1('bind-finish',{...grant,...owner,password:'wrong'},401)
       assert.deepEqual(await counts(),before)
