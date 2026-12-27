@@ -41,15 +41,39 @@ function subjects(env, { openid, unionid }) {
   return {
     subject: digest(JSON.stringify([env.WECHAT_MINI_APP_ID, openid])),
     union: unionid ? digest(unionid.toLowerCase()) : null,
+    exact: unionid ? digest(unionid) : null,
   }
 }
 
-// A new grant cannot take ownership of any existing public-account identity.
-// The development dataset is small. Compare digests without storing raw IDs.
-async function conflict(db, uid, union) {
-  return db.one(
-    'SELECT 1 FROM wechat WHERE user_id=? OR SHA2(LOWER(TRIM(unionid)),256)=? LIMIT 1',
-    [uid, union])
+// A public-account scan can leave a row without creating a user. Treat it as
+// unowned only after an exact match and the same checks as the Identity writer.
+// This is not sufficient evidence for sign-in. No legacy row is ever claimed.
+async function accountHistory(db, { union, exact }, uid = null, lock = false) {
+  const suffix = lock ? ' FOR UPDATE' : ''
+  if (uid && await db.one('SELECT 1 FROM wechat WHERE user_id=? LIMIT 1' + suffix, [uid])) return 'conflict'
+  if (!union) return 'none'
+  const rows = await db.query(
+    `SELECT id,user_id,SHA2(unionid,256) AS exact_hash,SHA2(LOWER(TRIM(openid)),256) AS open_hash,
+            (CHAR_LENGTH(openid)>0 AND openid NOT REGEXP '[[:space:]]'
+             AND unionid NOT REGEXP '[[:space:]]') AS valid_ids
+       FROM wechat WHERE SHA2(LOWER(TRIM(unionid)),256)=? LIMIT 2` + suffix,
+    [union])
+  if (!rows.length) return 'none'
+  const row = rows[0]
+  if (rows.length !== 1 || row.user_id !== null || !isId(row.id) ||
+      row.valid_ids !== 1 || !row.open_hash || row.exact_hash !== exact) return 'conflict'
+  const open = row.open_hash
+  if (await db.one('SELECT 1 FROM wechat WHERE SHA2(LOWER(TRIM(openid)),256)=? AND id<>? LIMIT 1' + suffix, [open,row.id]) ||
+      await db.one('SELECT 1 FROM wx WHERE SHA2(LOWER(TRIM(wx_openid)),256)=? AND user_id IS NOT NULL LIMIT 1' + suffix, [open]) ||
+      await db.one('SELECT 1 FROM user WHERE SHA2(LOWER(TRIM(wx_openid)),256)=? LIMIT 1' + suffix, [open])) return 'conflict'
+  try {
+    if (await db.one('SELECT 1 FROM auth_identities WHERE SHA2(LOWER(TRIM(openid)),256)=? ' +
+      'OR SHA2(LOWER(TRIM(unionid)),256)=? LIMIT 1' + suffix, [open,union])) return 'conflict'
+  } catch (err) {
+    // Only the optional legacy auth schema can be absent.
+    if (!missing(err)) throw err
+  }
+  return 'scan'
 }
 
 export async function approveBinding(ctx, key, record, identity, commit) {
@@ -67,7 +91,7 @@ export async function approveBinding(ctx, key, record, identity, commit) {
 // Return undefined only when no explicit grant exists, allowing the original
 // official-account lookup. A conflicting grant must stop resolution.
 export async function devBinding(ctx, identity, previous) {
-  const subject = previous ? { subject: previous.subject, union: previous.union } : subjects(ctx.env, identity)
+  const subject = previous ? { subject: previous.subject, union: previous.union, exact: previous.exact } : subjects(ctx.env, identity)
   if (!subject) return
   let rows
   try {
@@ -83,7 +107,7 @@ export async function devBinding(ctx, identity, previous) {
   if (rows.length !== 1 || row.subject_hash !== subject.subject || !isId(uid) ||
       (row.union_hash && row.union_hash !== subject.union) ||
       !await ctx.db.one('SELECT id FROM user WHERE id=? AND status=10', [uid]) ||
-      await conflict(ctx.db, uid, subject.union)) return null
+      await accountHistory(ctx.db, subject, uid) === 'conflict') return null
   return { uid, ...subject }
 }
 
@@ -99,8 +123,11 @@ async function register(ctx, record, username, password) {
   const internal = registrationAuthority(ctx)
   const blocked = await throttle(ctx, 'rate_limit:wechat-mini:register:' + ctx.ip, 5, 900)
   if (blocked) return blocked
+  const history = await accountHistory(ctx.db, record)
+  if (history === 'conflict') reject(ctx)
   const { data, status } = await request(ctx, '/internal/account/mini-dev-register', {
     username, password, subjectHash: record.subject, unionHash: record.union,
+    ...(history === 'scan' ? { unionExactHash: record.exact } : {}),
   }, { internal, timeout: 12000 })
   if (status === 409 || status === 400) ctx.error(status, '注册未完成，请检查账号、密码和绑定状态。')
   if (![200, 201].includes(status) || data.success !== true || !isId(data.uid) ||
@@ -125,7 +152,7 @@ async function register(ctx, record, username, password) {
 // the original browser pairing until the existing three-minute deadline.
 export async function offerAccountChoice(ctx, record, identity, commit) {
   const subject = subjects(ctx.env, identity)
-  if (subject && (!subject.union || !await conflict(ctx.db, null, subject.union))) {
+  if (subject && await accountHistory(ctx.db, subject) !== 'conflict') {
     try {
       await ctx.db.query('SELECT user_id,subject_hash,union_hash FROM wechat_mini_dev_binding LIMIT 0')
       const next = { origin: record.origin, browser: record.browser, linkOnMiss: true, ...subject, status: 'unbound' }
@@ -194,7 +221,7 @@ async function link(ctx, record, username, password) {
       const row = await db.one('SELECT username,status FROM user WHERE id=? FOR UPDATE', [user.id])
       if (!row || +row.status !== 10 || row.username !== username ||
           (sharedWritePhase(ctx.env) !== 'off' && user.sessionVersion !== await currentVersion(ctx, user.id)) ||
-          await conflict(db, user.id, record.union)) reject(ctx)
+          await accountHistory(db, record, user.id, true) === 'conflict') reject(ctx)
       // Unique indexes enforce one user per identity across both API nodes.
       // No UPDATE, replacement or write to an existing identity is allowed.
       await db.query('INSERT INTO wechat_mini_dev_binding (user_id,subject_hash,union_hash) VALUES (?,?,?)',

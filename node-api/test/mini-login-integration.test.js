@@ -331,13 +331,15 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
         uid = row.id
       } else if (req.url === register && internal === env.IDENTITY_IAM_INTERNAL_API_TOKEN) {
         if (await db.one('SELECT id FROM user WHERE username=?',[input.username])) return send(409,{ code:'CONFLICT' })
-        uid = 47
         await db.transaction(async conn => {
-          await conn.query('INSERT INTO user(id,username,password_hash) VALUES(?,?,?)',
-            [uid,input.username,await hashPassword(input.password)])
+          const created = await conn.query('INSERT INTO user(username,password_hash) VALUES(?,?)',
+            [input.username,await hashPassword(input.password)])
+          uid = created.insertId
           await conn.query('INSERT INTO wechat_mini_dev_binding(user_id,subject_hash,union_hash) VALUES(?,?,?)',
             [uid,input.subjectHash,input.unionHash])
         })
+      } else if (req.url === '/v1/auth/logout') {
+        return send(200,{ revoked:true })
       } else if (req.url === issue && internal === env.IDENTITY_TOKEN_ISSUANCE_INTERNAL_API_TOKEN) {
         uid = input.legacyUserId
       } else return send(404,{})
@@ -485,6 +487,141 @@ test('two API instances share one-shot mini logins with real Redis and MySQL', {
       await b1('bind-finish',duplicate,429)
       assert.equal(requests.length,sent)
       assert.deepEqual(await counts(),before)
+    })
+
+    await t.test('isolated legacy scan history on the development site', async t => {
+      await Promise.all([a.redis.select(2), b.redis.select(2)])
+      const owner = { ...existing, username:'fixtureOrphan' }
+      const oldClient = { ...existing, username:'fixtureDedicated' }
+      const signup = { ...fresh, username:'fixtureOrphanNew' }
+      const hash = await hashPassword(existing.password)
+      await db.query('INSERT INTO user(id,username,password_hash) VALUES (48,?,?),(49,?,?)',
+        [owner.username,hash,oldClient.username,hash])
+      await db.query("INSERT INTO user(id,status,wx_openid) VALUES(50,0,'disabled-owner')")
+      const historical = async (code, openid = 'official-' + code, unionid = identity(code).unionid, uid = null) => {
+        await db.query('INSERT INTO wechat(openid,unionid,user_id) VALUES(?,?,?)',[openid,unionid,uid])
+      }
+      const publicRows = async () => Promise.all([
+        db.query('SELECT * FROM wechat ORDER BY id'),
+        db.query('SELECT * FROM wx ORDER BY id'),
+        db.query('SELECT id,wx_openid FROM user WHERE wx_openid IS NOT NULL ORDER BY id'),
+        db.query('SELECT * FROM auth_identities ORDER BY openid,unionid'),
+      ])
+      const denied = async (code, optIn = true) => {
+        const { browser,phone } = await start(code,optIn)
+        const sent = requests.length
+        assert.deepEqual(await b0('confirm',phone),{ status:'fallback' },code)
+        assert.deepEqual(await b1('poll',browser),{ status:'fallback' },code)
+        assert.equal(requests.length,sent)
+      }
+
+      await t.test('an exact scan alone cannot sign in, but password binding survives both nodes',async () => {
+        const code = 'OrphanLink'
+        await historical(code)
+        const before = await counts(), history = await publicRows()
+        await denied(code,false)
+        const grant = await approve(code)
+        assert.deepEqual(await counts(),before)
+        const result = await b1('bind-finish',{ ...grant,...owner })
+        assert.equal(decodeJwt(result.token.accessToken).uid,48)
+        assert.deepEqual(requests.at(-1),{path:login,input:owner,internal:undefined})
+        assert.deepEqual(await counts(),{...before,grantsCount:before.grantsCount+1})
+        await checkLogin(code,48,0,true)
+        await checkLogin(code,48,0,false)
+        assert.deepEqual(await publicRows(),history)
+        const { browser,phone } = await start(code)
+        assert.deepEqual(await b1('confirm',phone),{ status:'confirmed' })
+        await db.query('UPDATE user SET status=0 WHERE id=48')
+        assert.deepEqual(await b0('poll',browser),{ status:'fallback' })
+        await denied(code)
+      })
+
+      await t.test('only a verified unowned row adds the case-sensitive digest to registration',async () => {
+        const code = 'OrphanRegister', id = identity(code)
+        await historical(code)
+        const before = await counts(), history = await publicRows()
+        const grant = await approve(code)
+        const result = await b0('bind-finish',{...grant,...signup,register:true})
+        const uid = decodeJwt(result.token.accessToken).uid
+        assert.equal(uid,(await db.one('SELECT id FROM user WHERE username=?',[signup.username])).id)
+        assert.deepEqual(requests.at(-1),{ path:register,internal:env.IDENTITY_IAM_INTERNAL_API_TOKEN,
+          input:{...signup,subjectHash:digest(JSON.stringify([env.WECHAT_MINI_APP_ID,id.openid])),
+            unionHash:digest(id.unionid.toLowerCase()),unionExactHash:digest(id.unionid)} })
+        assert.deepEqual(await counts(),{users:before.users+1,grantsCount:before.grantsCount+1})
+        await checkLogin(code,uid,0,true)
+        assert.deepEqual(await publicRows(),history)
+        // A late public-account claim also invalidates a previously issued grant.
+        await db.query('UPDATE wechat SET user_id=50 WHERE unionid=?',[id.unionid])
+        await denied(code)
+      })
+
+      await t.test('ownership added after phone approval blocks linking and registration',async () => {
+        const before = await counts()
+        await historical('LateWxOwner')
+        const grant = await approve('LateWxOwner')
+        await db.query("INSERT INTO wx(user_id,wx_openid) VALUES(50,'official-LateWxOwner')")
+        const linked = await publicRows()
+        await b1('bind-finish',{ ...grant,...oldClient },409)
+        assert.deepEqual(await publicRows(),linked)
+        await historical('LateOAuth')
+        const next = await approve('LateOAuth')
+        await db.query("INSERT INTO auth_identities VALUES('wechat_official_account',?,'other-identity',?)",
+          [official,identity('LateOAuth').unionid])
+        const sent = requests.length, registered = await publicRows()
+        await b0('bind-finish',{...next,...fresh,username:'fixtureLate',register:true},409)
+        assert.equal(requests.length,sent)
+        assert.deepEqual(await publicRows(),registered)
+        assert.deepEqual(await counts(),before)
+      })
+
+      await t.test('ambiguous, malformed or previously owned legacy scans cannot enter account choice',async () => {
+        await historical('WrongCase','case-official',identity('WrongCase').unionid.toLowerCase())
+        await historical('BlankOpen','')
+        await historical('SpaceOpen','invalid openid')
+        await historical('Disabled','disabled-public',identity('Disabled').unionid,50)
+        await historical('UserOwner','disabled-owner')
+        await historical('OAuthOpen')
+        await db.query("INSERT INTO auth_identities VALUES('wechat_official_account',?,'official-OAuthOpen',NULL)",[official])
+        const before = await counts(), history = await publicRows()
+        for (const code of ['WrongCase','BlankOpen','SpaceOpen','Disabled','UserOwner','OAuthOpen','LateWxOwner','LateOAuth']) {
+          await denied(code)
+        }
+        assert.deepEqual(await counts(),before)
+        assert.deepEqual(await publicRows(),history)
+      })
+
+      await t.test('dedicated two-code linking still works without the optional OAuth table',async () => {
+        const code = 'OldDedicated'
+        await historical(code)
+        const history = await publicRows()
+        await db.query('RENAME TABLE auth_identities TO optional_oauth_fixture')
+        try {
+          const {scene,browserKey,checkNumber} = await b0('bind-start',{ username:oldClient.username })
+          const review = await b1('inspect',{scene})
+          assert.equal(review.purpose,'bind')
+          assert.equal(review.linkOnMiss,undefined)
+          const receipt = await b0('confirm',{scene,checkNumber,phoneKey:review.phoneKey,approved:true,code,purpose:'bind'})
+          assert.equal(receipt.status,'binding')
+          assert.match(receipt.bindingCode,/^\d{6}$/)
+          const result = await b1('bind-finish',{...oldClient,scene,browserKey,approved:true,bindingCode:receipt.bindingCode})
+          assert.equal(decodeJwt(result.token.accessToken).uid,49)
+          await checkLogin(code,49,0,true)
+        } finally {
+          await db.query('RENAME TABLE optional_oauth_fixture TO auth_identities')
+        }
+        assert.deepEqual(await publicRows(),history)
+      })
+
+      await t.test('multiple scan rows never qualify on older schemas without unique indexes',async () => {
+        // Last fixture only. The current baseline enforces both keys in MySQL.
+        await db.query('ALTER TABLE wechat DROP INDEX openid, DROP INDEX unionid')
+        await historical('ManyUnion')
+        await historical('ManyUnion','second-official')
+        await historical('ManyOpen')
+        await historical('OtherScan','official-ManyOpen')
+        await denied('ManyUnion')
+        await denied('ManyOpen')
+      })
     })
   })
 })
