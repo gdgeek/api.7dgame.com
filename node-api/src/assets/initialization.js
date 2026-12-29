@@ -6,6 +6,7 @@ const measuredTypes = new Set(['picture', 'video', 'audio', 'polygen', 'voxel'])
 const axes = ['x', 'y', 'z']
 const pixel = value => Number.isInteger(value) && value > 0 && value <= 2147483647
 const kind = type => typeof type === 'string' ? type.trim().toLowerCase() : ''
+export const measuredResource = type => measuredTypes.has(kind(type))
 
 // json_encode uses scientific notation for tiny fractional measurements.
 function measurement(key, value) {
@@ -50,7 +51,7 @@ export function initialize(values, previous) {
   if (values.info && typeof values.info === 'object') {
     values.info = decoded(stringifyIntegerJson(values.info), true)
   }
-  if (!measuredTypes.has(kind(type))) return
+  if (!measuredResource(type)) return
   if (previous && !Object.hasOwn(values, 'info')) {
     if (type !== previous.type || (Object.hasOwn(values, 'file_id') && Number(values.file_id) !== Number(previous.file_id))) {
       return 'Initialize the new file or resource type and provide its info.'

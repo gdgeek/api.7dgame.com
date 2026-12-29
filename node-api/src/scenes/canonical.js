@@ -62,13 +62,27 @@ function quoted(v) {
   return JSON.stringify(v).replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029')
 }
 
-export function canonical(value, limit = 512) {
+const canonicalDepth = 512
+export function canonical(value, limit = canonicalDepth) {
   if (limit < 0) throw new RangeError('JSON depth exceeded')
   if (value === null || typeof value !== 'object' || JSON.isRawJSON(value)) return quoted(value)
   if (numeric in value) return value[numeric]
   if (Array.isArray(value)) return '[' + value.map(v => canonical(v, limit - 1)).join(',') + ']'
   const keys = Object.keys(value).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
   return '{' + keys.map(k => quoted(k) + ':' + canonical(value[k], limit - 1)).join(',') + '}'
+}
+
+// Encoded JSON in a scene field is unwrapped when deriving its revision.
+// Reserve the same two levels for the revision object and its attributes.
+export function canReviseEncodedJson(text) {
+  try {
+    const value = decoded(text, false, true)
+    if (value !== text) canonical(value, canonicalDepth - 2)
+    return true
+  } catch (error) {
+    if (error instanceof RangeError) return false
+    throw error
+  }
 }
 
 export function revision(row, code) {

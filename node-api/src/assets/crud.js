@@ -14,7 +14,7 @@ import { initialize } from './initialization.js'
 import { placementErrors } from '../scenes/dependencies.js'
 import { storagePath } from './storage.js'
 import { storageAddress } from './storage-address.js'
-import { fileRules, validateFields } from './validation.js'
+import { fileRules, validateAssetJson, validateFields } from './validation.js'
 import { fileLinkWrite, currentFile } from './file-link-write.js'
 import { fileReferences } from './file-references.js'
 
@@ -166,11 +166,14 @@ async function validate(ctx, model, row, values, previous) {
     if (!errors.has(key)) errors.set(key, label(table, key) + suffix)
   }
   validateFields(row, model, invalid)
-  if (table === 'resource') {
+  validateAssetJson(model, row, values, invalid)
+  // Keep existing measurement errors for scalar input. Invalid objects
+  // must not be normalized through a potentially lossy JSON conversion.
+  if (table === 'resource' && (!errors.has('info') || typeof values.info !== 'object')) {
     const issue = initialize(values, previous)
     if (issue) errors.set('info', issue)
   }
-  if (table === 'meta' && 'data' in values) {
+  if (table === 'meta' && 'data' in values && !errors.has('data')) {
     const issues = await placementErrors(ctx.db, 'meta', values.data, previous?.data)
     if (issues.length) errors.set('data', issues)
   }
@@ -244,17 +247,15 @@ async function save(ctx, model, previous) {
   }
   if (table === 'space') {
     values.data = compactData(Object.hasOwn(values, 'data') ? values.data : decoded(row.data), row.image_id)
-    // Develop's Space::beforeValidate encodes arrays before Yii binds the
-    // JSON column. Keep that scalar representation stable across updates.
-    if (values.data && typeof values.data === 'object') {
-      const data = decodePhp(JSON.stringify(values.data), true)
-      values.data = JSON.stringify(data).replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029')
-    }
-    // SpaceController retains Yii's built-in CreateAction, so its custom
-    // actionCreate() duplicate lookup is never dispatched over HTTP.
   }
   const errors = await validate(ctx, model, row, values, previous)
   if (errors) return errors
+  if (table === 'space' && values.data && typeof values.data === 'object') {
+    // Develop's Space::beforeValidate encodes arrays before Yii binds the
+    // JSON column. Keep that scalar representation stable across updates.
+    const data = decodePhp(JSON.stringify(values.data), true)
+    values.data = JSON.stringify(data).replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029')
+  }
   if (!previous && table === 'file') {
     // Yii File::beforeInsert tries get_headers when either metadata item is
     // absent. A relative URL cannot supply headers and the insert fails.

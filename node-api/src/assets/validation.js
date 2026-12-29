@@ -1,3 +1,7 @@
+import { isStorableJson } from '../mysql-json.js'
+import { canReviseEncodedJson } from '../scenes/canonical.js'
+import { measuredResource } from './initialization.js'
+
 // Import and campus inserts bypass CRUD. Apply the same Yii scalar rules before
 // MySQL can silently coerce a value in NO_ENGINE_SUBSTITUTION mode.
 export const fileRules = {
@@ -29,4 +33,34 @@ export function validateFields(row, { required = [], text = [], numbers = [] }, 
 export function assertFields(ctx, path, row, rules = fileRules) {
   if (!row || typeof row !== 'object' || Array.isArray(row)) ctx.error(400, 'Invalid ' + path)
   validateFields(row, rules, (key, message) => ctx.error(400, path + '.' + key + message))
+}
+
+// Space data and measured info are encoded as strings inside MySQL JSON.
+// Their inner keys and nesting don't count toward the native JSON limits,
+// but serializing non-finite numbers would still silently change them to null.
+function finiteNumbers(value) {
+  const pending = [value]
+  while (pending.length) {
+    const item = pending.pop()
+    if (typeof item === 'number' && !Number.isFinite(item)) return false
+    if (item && typeof item === 'object') {
+      for (const child of Object.values(item)) pending.push(child)
+    }
+  }
+  return true
+}
+
+export function validateAssetJson({ table, json = [] }, row, values, invalid) {
+  for (const key of json) {
+    const value = values[key]
+    if (value == null) continue
+    const encoded = typeof value === 'object' && (
+      (table === 'space' && key === 'data') ||
+      (table === 'resource' && key === 'info' && measuredResource(row.type))
+    )
+    const valid = encoded ? finiteNumbers(value) : isStorableJson(value)
+    if (!valid || (table === 'meta' && typeof value === 'string' && !canReviseEncodedJson(value))) {
+      invalid(key, '必须是有效的 JSON。')
+    }
+  }
 }
