@@ -105,6 +105,8 @@ function profileChanges(body, current) {
     const value = key === 'status' ? integer(body.status) : optional(body[key])
     if (value !== current[key]) changes[key] = value
   }
+  // Verification belongs to the address that was verified, as in Identity.
+  if (Object.hasOwn(changes, 'email')) changes.email_verified_at = null
   return changes
 }
 

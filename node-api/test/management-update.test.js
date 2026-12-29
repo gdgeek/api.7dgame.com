@@ -61,3 +61,35 @@ test('an organization removed before the write rejects the entire profile change
   assert.deepEqual(result, { status:422, data:{ code:4220, message:'存在无效的 organization_ids' } })
   assert.deepEqual(writes, [])
 })
+
+test('a changed or removed address loses its verification in the same update', async () => {
+  const email = 'current@example.invalid'
+  for (const [given, expected] of [[' new@example.invalid ', 'new@example.invalid'], [email.toUpperCase(), email.toUpperCase()], [' ', null], [null, null]]) {
+    const { run, writes } = fixture({ current:{ id:7, email, status:10 } })
+    const { status, data } = await run({ email:given })
+    assert.equal(status, 200)
+    assert.equal(data.data.email, expected)
+    assert.equal('email_verified_at' in data.data, false)
+    const updates = writes.filter(([sql]) => sql.startsWith('UPDATE user SET'))
+    assert.equal(updates.length, 1)
+    const [fields, id] = updates[0][1]
+    assert.equal(id, 7)
+    assert.equal(fields.email, expected)
+    assert.equal(fields.email_verified_at, null)
+  }
+})
+
+test('an omitted or unchanged address keeps its verification', async () => {
+  const email = 'current@example.invalid'
+  for (const patch of [{ email }, { email:' ' + email + ' ' }, { nickname:'updated' }, { organization_ids:[] }]) {
+    const { run, writes } = fixture({ current:{ id:7, email, status:10 } })
+    const { status, data } = await run(patch)
+    assert.equal(status, 200)
+    assert.equal(data.data.email, email)
+    for (const [sql, [fields]] of writes) {
+      if (!sql.startsWith('UPDATE user SET')) continue
+      assert.equal('email' in fields, false)
+      assert.equal('email_verified_at' in fields, false)
+    }
+  }
+})
