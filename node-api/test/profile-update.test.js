@@ -83,6 +83,18 @@ test('avatar updates lock accounts in id order before the file, including same-o
   }
 })
 
+test('profile JSON text preserves apostrophes and matches structured info', async () => {
+  const values = [{ display:"O'Reilly" }, { title:"one','other':'two" }, ["one','two"], { "user's":{ note:"ok" } }]
+  for (const expected of values) {
+    for (const info of [expected, JSON.stringify(expected)]) {
+      const { update } = fixture()
+      assert.deepEqual((await update({ info })).data.userInfo.info, expected)
+    }
+  }
+  const { update } = fixture()
+  assert.deepEqual((await update({ info:"{'legacy':[1,null]}" })).data.userInfo.info, { legacy:[1, null] })
+})
+
 test('explicit null or empty profile fields remain distinct from omitted fields', async () => {
   for (const nickname of [null, '', 'changed']) {
     const { update, state } = fixture()

@@ -1,5 +1,6 @@
 import { accountSaveOptions } from './account-initialization.js'
 import { validNickname } from './nickname.js'
+import { decodeProfileInfo } from './profile-info.js'
 import { file, fileById } from '../assets/models.js'
 import { isId, localDate, now, organizations, roleNames } from './common.js'
 import { sharedWritePhase } from './route-policy.js'
@@ -60,8 +61,8 @@ async function profilePatch(ctx) {
     changes.avatar_id = avatar_id || null
   }
   if (info !== undefined) {
-    const value = typeof info === 'string' ? parseInfo(info.replaceAll("'", '"')) : info
-    if (typeof value !== 'object' || (value === null && info !== null)) invalid(ctx)
+    const value = decodeProfileInfo(info)
+    if (value === undefined) invalid(ctx)
     changes.info = value === null ? null : JSON.stringify(value)
   }
   return { nickname, changes, avatarOwner }
