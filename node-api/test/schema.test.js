@@ -53,6 +53,12 @@ test('db commands fail closed without an explicit target and matching write conf
     [{ MYSQL_DB:'target' }, ['db/nickname/plan','--confirm=target']],
     [{ MYSQL_DB:'target' }, ['db/nickname/verify','--apply']],
     [{ MYSQL_DB:'target' }, ['db/nickname/down','--confirm=target']],
+    [{ MYSQL_DB:'target' }, ['db/file-references/up']],
+    [{ MYSQL_DB:'target' }, ['db/file-references/up','--confirm=other']],
+    [{ MYSQL_DB:'target' }, ['db/file-references/up','--confirm=target','--force']],
+    [{ MYSQL_DB:'target' }, ['db/file-references/plan','--confirm=target']],
+    [{ MYSQL_DB:'target' }, ['db/file-references/verify','--apply']],
+    [{ MYSQL_DB:'target' }, ['db/file-references/down','--confirm=target']],
   ]) await assert.rejects(runConsole({ env }, args), /MYSQL_DB|arguments/)
 })
 
@@ -248,6 +254,52 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('root','01')")
     const ranked = await users({ db, query: { sort:'roles', order:'desc' } })
     assert.deepEqual(ranked.data.map(row => [row.id, row.roles]), [[2, ['admin']], [1, ['user']]])
+    await t.test('optional file protection keeps previews, owners and required file keys separate', async () => {
+      const plan = () => run('db/file-references/plan').then(JSON.parse)
+      const upgrade = () => run('db/file-references/up', confirm).then(JSON.parse)
+      const history = () => db.query('SELECT * FROM migration ORDER BY version')
+      const versions = await history()
+      const pending = ['edu_class.image_id', 'edu_school.image_id', 'group.image_id', 'meta.image_id',
+        'phototype.image_id', 'resource.image_id', 'user_info.avatar_id', 'verse.image_id']
+      assert.deepEqual((await plan()).pending, pending)
+      await assert.rejects(run('db/file-references/verify'), /require SET NULL/)
+      await db.query('ALTER TABLE verse DROP FOREIGN KEY `fk-verse-image_id`')
+      await assert.rejects(upgrade(), /verse\.image_id/)
+      await db.query('ALTER TABLE verse ADD CONSTRAINT `fk-verse-image_id` FOREIGN KEY (image_id) REFERENCES file(id) ON DELETE CASCADE')
+      assert.deepEqual((await plan()).pending, pending)
+      await db.query('CREATE TABLE name_collision (id INT PRIMARY KEY, image_id INT, CONSTRAINT `fk-verse-image_id-nullable` ' +
+        'FOREIGN KEY (image_id) REFERENCES file(id))')
+      await assert.rejects(upgrade(), /name already in use/)
+      await db.query('DROP TABLE name_collision')
+      assert.deepEqual((await plan()).pending, pending)
+      await db.query("INSERT INTO user(id,username) VALUES(32,'cover_owner')")
+      await db.query("INSERT INTO file(id,user_id,md5) VALUES(33,32,'cover'),(34,1,'picture')")
+      await db.query("INSERT INTO verse(id,name,author_id,image_id) VALUES(33,'shared',1,33)")
+      await db.query("INSERT INTO resource(id,author_id,file_id,image_id,type,name) VALUES(34,1,34,33,'picture','sample')")
+      await db.query('INSERT INTO user_info(id,user_id,avatar_id,gold,points) VALUES(33,1,33,8,37)')
+      // Emulate an interruption between the first two implicit commits.
+      const interrupted = { ...db, query(sql, args) {
+        if (sql.startsWith('ALTER TABLE `edu_school`')) throw new Error('maintenance interrupted')
+        return db.query(sql, args)
+      } }
+      await assert.rejects(runConsole({ db:interrupted, env }, ['db/file-references/up', confirm]), /maintenance interrupted/)
+      assert.deepEqual((await plan()).pending, pending.slice(1))
+      assert.deepEqual((await upgrade()).changed, pending.slice(1))
+      assert.deepEqual((await upgrade()).changed, [])
+      assert.equal(JSON.parse(await run('db/file-references/verify')).status, 'current')
+      assert.deepEqual(await history(), versions)
+      assert.equal(JSON.parse(await run('db/verify')).verified, true)
+      assert.equal((await db.one('SELECT image_id FROM verse WHERE id=33')).image_id, 33)
+      await db.query('DELETE FROM user WHERE id=32')
+      assert.deepEqual(await db.one('SELECT author_id,image_id FROM verse WHERE id=33'), { author_id:1, image_id:null })
+      assert.deepEqual(await db.one('SELECT file_id,image_id FROM resource WHERE id=34'), { file_id:34, image_id:null })
+      assert.deepEqual(await db.one('SELECT gold,points,avatar_id FROM user_info WHERE id=33'), { gold:8, points:37, avatar_id:null })
+      await db.query('DELETE FROM verse WHERE id=33')
+      await db.query('DELETE FROM resource WHERE id=34')
+      await db.query('DELETE FROM file WHERE id=34')
+      await db.query('DELETE FROM user_info WHERE id=33')
+    })
+
     await t.test('the optional nickname upgrade preserves existing values and versions', async () => {
       const history = () => db.query("SELECT version,apply_time FROM migration WHERE version LIKE 'node:%' ORDER BY version")
       const initial = await history()

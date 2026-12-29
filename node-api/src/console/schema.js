@@ -5,10 +5,11 @@ import { unsupportedRules } from '../identity/rbac.js'
 import routes from '../routes.json' with { type: 'json' }
 import { webMigration } from './webmcp.js'
 import { nicknameMigration } from './nickname.js'
+import { fileReferenceMigration } from './file-references.js'
 
 // Explicit ordering, no filesystem glob and no automatic discovery of scripts.
 // A node: record in migration is proof of installation, not an instruction
-// to run any of the old migrations. Keep the four specialist CLIs independent.
+// to run any of the old migrations. Keep specialist CLIs independent.
 const upgrades = ['001-resource-subtitle']
 const web = ['p1', 'p2', 'authoring']
 const roles = ['root', 'admin', 'manager', 'user', 'developer']
@@ -126,18 +127,20 @@ async function apply(ctx, item, previous) {
 
 export async function schemaCommand(ctx, command, args) {
   const target = ctx.env.MYSQL_DB || ctx.env.MYSQL_DATABASE
-  const nickname = /^db\/nickname\/(plan|verify|up)$/.exec(command)?.[1]
-  const write = ['db/init', 'db/upgrade'].includes(command) || nickname === 'up'
+  const special = /^db\/(nickname|file-references)\/(plan|verify|up)$/.exec(command)
+  const mode = special?.[2]
+  const write = ['db/init', 'db/upgrade'].includes(command) || mode === 'up'
   if (!target || !/^[a-zA-Z0-9_-]{1,64}$/.test(target) || /^(mysql|sys|information_schema|performance_schema)$/i.test(target)) {
     throw new Error('Set MYSQL_DB explicitly to a non-system database.')
   }
-  const read = ['db/status', 'db/verify'].includes(command) || nickname === 'plan' || nickname === 'verify'
+  const read = ['db/status', 'db/verify'].includes(command) || mode === 'plan' || mode === 'verify'
   if (write ? args.length !== 1 || args[0] !== '--confirm=' + target : args.length || !read) {
     throw new Error('Invalid database arguments. Writes require --confirm=<database>.')
   }
   const { db } = ctx
   if ((await db.one('SELECT DATABASE() AS name')).name !== target) throw new Error('Database selection mismatch.')
-  if (nickname) return nicknameMigration(db, nickname)
+  if (special?.[1] === 'nickname') return nicknameMigration(db, mode)
+  if (special?.[1] === 'file-references') return fileReferenceMigration(db, mode)
   const plan = await databasePlan()
   let info = await state(db, plan)
   if (command === 'db/status') return JSON.stringify(info)

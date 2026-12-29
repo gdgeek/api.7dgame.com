@@ -1,13 +1,6 @@
-// A file may be both a resource attachment and a parent of unrelated rows.
-// These are the baseline's foreign keys to file.id, including SET NULL links.
-const references = [
-  ['resource', 'file_id'], ['resource', 'image_id'],
-  ['space', 'file_id'], ['space', 'image_id'], ['space', 'mesh_id'],
-  ['user_info', 'avatar_id'], ['verse', 'image_id'], ['meta', 'image_id'],
-  ['phototype', 'image_id'], ['group', 'image_id'],
-  ['edu_class', 'image_id'], ['edu_school', 'image_id'],
-]
-const unused = references.map(([table, column]) =>
+import { fileReferences } from './file-references.js'
+
+const unused = fileReferences.map(({ table, column }) =>
   'NOT EXISTS (SELECT 1 FROM `' + table + '` WHERE `' + column + '`=file.id FOR SHARE)').join(' AND ')
 
 // Both callers hold the parent rows FOR UPDATE in this transaction. Returning
