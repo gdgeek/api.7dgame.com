@@ -50,9 +50,13 @@ async function profilePatch(ctx) {
   const { nickname, avatar_id, info } = ctx.body
   if (!await validNickname(ctx.db, nickname)) invalid(ctx)
   const changes = {}
+  let avatarOwner
   if (avatar_id !== undefined) {
-    if (avatar_id != null && avatar_id !== '' &&
-        (!isId(avatar_id) || !await ctx.db.one('SELECT id FROM file WHERE id=?', [avatar_id]))) invalid(ctx)
+    if (avatar_id != null && avatar_id !== '') {
+      if (!isId(avatar_id)) invalid(ctx)
+      avatarOwner = (await ctx.db.one('SELECT user_id FROM file WHERE id=?', [avatar_id]))?.user_id
+      if (!avatarOwner) invalid(ctx)
+    }
     changes.avatar_id = avatar_id || null
   }
   if (info !== undefined) {
@@ -60,18 +64,29 @@ async function profilePatch(ctx) {
     if (typeof value !== 'object' || (value === null && info !== null)) invalid(ctx)
     changes.info = value === null ? null : JSON.stringify(value)
   }
-  return { nickname, changes }
+  return { nickname, changes, avatarOwner }
+}
+
+// Serialize with account deletion. Take account locks in id order so two
+// people can select each other's files without waiting on each other.
+async function lockProfile(ctx, db, avatarId, owner) {
+  const actor = +ctx.user.id
+  const lockOwner = () => db.one('SELECT id FROM user WHERE id=? LOCK IN SHARE MODE', [owner])
+  const ownerPresent = avatarId && owner < actor ? await lockOwner() : true
+  const user = await db.one(
+    'SELECT id,username,nickname,email,email_verified_at FROM user WHERE id=? FOR UPDATE', [actor])
+  if (!user) ctx.error(401, 'Your request was made with invalid credentials.')
+  if (avatarId) {
+    if (!ownerPresent || (owner > actor && !await lockOwner())) invalid(ctx)
+    if (!await db.one('SELECT id FROM file WHERE id=? AND user_id=? LOCK IN SHARE MODE', [avatarId, owner])) invalid(ctx)
+  }
+  return user
 }
 
 export async function updateProfile(ctx) {
-  const { nickname, changes } = await profilePatch(ctx)
+  const { nickname, changes, avatarOwner } = await profilePatch(ctx)
   return ctx.db.transaction(async db => {
-    const user = await db.one(
-      'SELECT id,username,nickname,email,email_verified_at FROM user WHERE id=? FOR UPDATE', [ctx.user.id])
-    if (!user) ctx.error(401, 'Your request was made with invalid credentials.')
-    if (changes.avatar_id && !await db.one('SELECT id FROM file WHERE id=? LOCK IN SHARE MODE', [changes.avatar_id])) {
-      invalid(ctx)
-    }
+    const user = await lockProfile(ctx, db, changes.avatar_id, avatarOwner)
     const fields = { updated_at: now() }
     if (nickname !== undefined) {
       fields.nickname = nickname

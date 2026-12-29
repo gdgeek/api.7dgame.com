@@ -1,4 +1,5 @@
 import { accountSaveOptions, ensureUserInfo, ExistingAccountDataError, initializeAccount } from './account-initialization.js'
+import { deleteLockedAccount } from './account-deletion.js'
 import { AccountConflict, findUsername, writeAccountRow } from './account-conflict.js'
 import { replaceAccountRoles } from './role-assignment.js'
 import { error } from '../http.js'
@@ -175,7 +176,7 @@ function mutate(action) {
       if (action === 'auth') return assign(ctx, db, id, roles)
       if (!ctx.user.roles.includes('root') && (roles.includes('admin') || (!deleting && roles.includes('manager')))) ctx.error(400, '权限不足')
       if (deleting) {
-        await db.query('DELETE FROM user WHERE id=?', [id])
+        await deleteLockedAccount(db, target.id)
         return { success: true }
       }
       if (!Object.hasOwn(ctx.body, 'nickname')) ctx.error(400, '缺乏 nickname 数据')

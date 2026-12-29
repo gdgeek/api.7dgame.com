@@ -4,7 +4,7 @@ import { error } from '../src/http.js'
 import { userRoutes } from '../src/identity/users.js'
 
 const route = 'v1/user/update'
-function fixture({ deleted, missingFile, failRead } = {}) {
+function fixture({ deleted, missingFile, missingOwner, failRead, owner = 19 } = {}) {
   let user = { id: 7, username: 'user', nickname: 'recent', email: 'updated@example.test', email_verified_at: 1 }
   let profile = { id: 5, user_id: 7, info: '{"current":1}', avatar_id: null, gold: 10, points: 9 }
   const authenticated = { ...user, nickname: 'older', email: null, roles: ['previous'] }
@@ -12,8 +12,8 @@ function fixture({ deleted, missingFile, failRead } = {}) {
   const avatar = { id: 8, url: 'http://[ip]/avatar' }
   const db = {
     async one(sql) {
-      assert.match(sql, /^SELECT id FROM file WHERE id=/)
-      return avatar
+      assert.match(sql, /^SELECT user_id FROM file WHERE id=/)
+      return { user_id: owner }
     },
     async transaction(work, options) {
       const actor = { ...user }, row = { ...profile }
@@ -21,12 +21,17 @@ function fixture({ deleted, missingFile, failRead } = {}) {
         async one(sql, args) { return (await this.query(sql, args))[0] },
         async query(sql, args) {
           statements.push(sql)
+          if (sql === 'SELECT id FROM user WHERE id=? LOCK IN SHARE MODE') {
+            assert.deepEqual(args, [owner])
+            return missingOwner ? [] : [{ id: owner }]
+          }
           if (sql.includes('FROM user WHERE')) {
             assert.match(sql, /FOR UPDATE$/)
             return deleted ? [] : [{ ...actor }]
           }
           if (sql.includes('FROM user_info WHERE')) return [{ ...row }]
           if (sql.startsWith('SELECT id FROM file')) {
+            assert.deepEqual(args.map(Number), [8, owner])
             assert.match(sql, /LOCK IN SHARE MODE$/)
             return missingFile ? [] : [avatar]
           }
@@ -69,6 +74,15 @@ test('partial profile edits preserve concurrent account changes and return the s
   assert.equal(state().authenticated.nickname, 'recent')
 })
 
+test('avatar updates lock accounts in id order before the file, including same-owner edits', async () => {
+  for (const owner of [3, 7, 19]) {
+    const { update, statements } = fixture({ owner })
+    await update({ avatar_id: 8 })
+    const locks = statements.slice(0, statements.findIndex(sql => sql.startsWith('SELECT id FROM file')))
+    assert.deepEqual(locks.map(sql => sql.endsWith('FOR UPDATE') ? 7 : owner), [...new Set([7, owner])].sort((a, b) => a - b))
+  }
+})
+
 test('explicit null or empty profile fields remain distinct from omitted fields', async () => {
   for (const nickname of [null, '', 'changed']) {
     const { update, state } = fixture()
@@ -84,7 +98,7 @@ test('explicit null or empty profile fields remain distinct from omitted fields'
 })
 
 test('an account or avatar removed after initial validation fails before any profile write', async () => {
-  for (const [options, status] of [[{ deleted: true }, 401], [{ missingFile: true }, 400]]) {
+  for (const [options, status] of [[{ deleted: true }, 401], [{ missingFile: true }, 400], [{ missingOwner: true }, 400]]) {
     const { update, statements } = fixture(options)
     await assert.rejects(update({ nickname: 'changed', avatar_id: 8 }), { status })
     assert.ok(statements.every(sql => sql.startsWith('SELECT')))

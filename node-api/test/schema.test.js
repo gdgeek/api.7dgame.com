@@ -16,7 +16,7 @@ import { userRoutes } from '../src/identity/users.js'
 import { routes as educationRoutes } from '../src/education.js'
 import { error } from '../src/http.js'
 import { users } from '../src/management/queries.js'
-import { batch, changeRole, create, update } from '../src/management/commands.js'
+import { batch, changeRole, create, remove, update } from '../src/management/commands.js'
 import { runConsole } from '../src/console/index.js'
 import { databasePlan } from '../src/console/schema.js'
 
@@ -219,6 +219,30 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         throw rollback
       }), e => e === rollback)
     })
+
+    for (const route of ['v1/person/delete', 'v1/plugin-user/delete-user']) {
+      await t.test(route + ' keeps other profiles and removes only the deleted account grants', async () => {
+        const rollback = new Error('discard account removal')
+        await assert.rejects(db.transaction(async tx => {
+          await tx.query("INSERT INTO user(id,username,status,created_at,updated_at) VALUES(31,'remove_me',10,1,1)")
+          await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES('31','user'),('031','user')")
+          await tx.query("INSERT INTO file(id,user_id,md5) VALUES(31,31,'owned'),(32,1,'other')")
+          await tx.query("INSERT INTO user_info(user_id,avatar_id,gold,points) VALUES(31,31,1,2),(1,31,9,35),(1,32,11,71)")
+          const handler = userRoutes[route] ?? remove
+          const response = await handler({
+            db:tx, route, env:{}, user:{ id:2, roles:['admin'] }, params:{ id:'31' }, body:{ id:31 }, error, status:assert.fail
+          })
+          assert.deepEqual(response, route === 'v1/person/delete' ? { success:true } : { code:0, message:'删除成功' })
+          assert.equal(await tx.one('SELECT id FROM user WHERE id=31'),null)
+          assert.equal(await tx.one('SELECT id FROM file WHERE id=31'),null)
+          assert.equal(await tx.one('SELECT id FROM user_info WHERE user_id=31'),null)
+          assert.deepEqual(await tx.query('SELECT avatar_id,gold,points FROM user_info WHERE user_id=1 ORDER BY gold'),
+            [{ avatar_id:null, gold:9, points:35 }, { avatar_id:32, gold:11, points:71 }])
+          assert.deepEqual(await tx.query("SELECT user_id FROM auth_assignment WHERE user_id IN ('31','031')"), [{ user_id:'031' }])
+          throw rollback
+        }), e => e === rollback)
+      })
+    }
 
     // A grant on the legacy text key '01' must not rank account 1 as root.
     await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('root','01')")

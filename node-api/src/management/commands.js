@@ -1,4 +1,5 @@
 import { accountSaveOptions, initializeAccount } from '../identity/account-initialization.js'
+import { deleteLockedAccount } from '../identity/account-deletion.js'
 import { AccountConflict, findUsername, writeAccountRow } from '../identity/account-conflict.js'
 import { replaceAccountRoles } from '../identity/role-assignment.js'
 import { nicknameValidator, validNickname } from '../identity/nickname.js'
@@ -176,8 +177,12 @@ export async function remove(ctx) {
   const { id } = ctx.body
   if (!isId(id)) return missing(ctx)
   if (+id === +ctx.user.id) return fail(ctx, 403, 2007, '不能删除当前登录用户')
-  const result = await ctx.db.query('DELETE FROM user WHERE id=?', [id])
-  return result.affectedRows ? { code: 0, message: '删除成功' } : missing(ctx)
+  return ctx.db.transaction(async db => {
+    const target = await db.one('SELECT id FROM user WHERE id=? FOR UPDATE', [id])
+    if (!target) return missing(ctx)
+    await deleteLockedAccount(db, target.id)
+    return { code: 0, message: '删除成功' }
+  }, accountSaveOptions)
 }
 
 export async function changeRole(ctx) {
