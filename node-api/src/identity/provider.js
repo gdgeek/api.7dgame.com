@@ -1,16 +1,13 @@
 import { Agent } from 'undici'
 import { enabled } from './common.js'
+import { invitationRead, sharedWritePhase } from './route-policy.js'
+
+export { sharedWrite, sharedWritePhase } from './route-policy.js'
 
 export const useIdentity = ctx => ctx.env.AUTH_PROVIDER?.trim().toLowerCase() === 'identity'
 export const canFallback = ctx => enabled(ctx.env.IDENTITY_AUTH_LEGACY_REFRESH_FALLBACK, true)
 export const iamSecret = env => env.IDENTITY_IAM_INTERNAL_API_TOKEN?.trim() || env.IDENTITY_INTERNAL_API_TOKEN?.trim()
 export const accountSecret = env => env.IDENTITY_ACCOUNT_INTERNAL_TOKEN || env.IDENTITY_INTERNAL_API_TOKEN
-
-export function sharedWritePhase(env) {
-  const phase = env?.IDENTITY_SHARED_WRITE_PHASE?.trim().toLowerCase() || 'off'
-  if (!['off', 'accounts', 'access'].includes(phase)) throw new Error('Invalid IDENTITY_SHARED_WRITE_PHASE.')
-  return phase
-}
 
 // Shared callback credential for revocation and the separately enabled mail relay.
 // Never reuse the opt-in fallback for issue-user-token or outbound account calls.
@@ -77,22 +74,6 @@ export async function request(ctx, path, payload, { method = 'POST', internal, a
   return { status, data }
 }
 
-const accountWrites = new Set([
-  'v1/user/update', 'v1/person/update', 'v1/person/delete', 'v1/plugin-campus/password',
-  'v1/plugin-user/create-user', 'v1/plugin-user/batch-create-users', 'v1/plugin-user/update-user',
-  'v1/plugin-user/delete-user', 'v1/plugin-user/create-invitation', 'v1/plugin-user/delete-invitation',
-])
-const accessWrites = new Set([
-  'v1/plugin-user/change-role', 'v1/person/auth', 'v1/organization/create',
-  'v1/organization/update', 'v1/organization/bind-user', 'v1/organization/unbind-user',
-])
-
-// Select by the resolved route, never by a proxy marker or a caller-supplied action.
-export function sharedWrite(ctx) {
-  const phase = sharedWritePhase(ctx.env)
-  return phase !== 'off' && (accountWrites.has(ctx.route) || (phase === 'access' && accessWrites.has(ctx.route)))
-}
-
 async function execute(ctx, action, body, params, authorization) {
   const internal = iamSecret(ctx.env)
   if (!internal) ctx.error(503, 'Identity write service is not configured.')
@@ -142,7 +123,7 @@ export async function proxyLifecycle(ctx, scope, path) {
     if (scope === 'invitation') {
       // The management reads still use the shared SQL and Redis stores. The
       // old public invitation API is disabled, including guest registration.
-      if (ctx.route === 'v1/plugin-user/invitations' || ctx.route === 'v1/plugin-user/invitation-records') return
+      if (invitationRead(ctx.route)) return
       ctx.error(403, '需要登录')
     }
     // A disabled or partially configured native handler must not re-enter the
