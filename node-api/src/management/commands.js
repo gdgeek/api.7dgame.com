@@ -3,6 +3,7 @@ import { replaceAccountRoles } from '../identity/role-assignment.js'
 import { hashPassword, isId, now, passwordErrors, randomKey, roleNames } from '../identity/common.js'
 import { revokeUserSessions } from '../identity/auth.js'
 import { fail, integer, invalid, missing, string } from './contract.js'
+import { addMemberships, replaceMemberships } from './organization-memberships.js'
 import { managed } from './queries.js'
 
 const levels = new Map([['root', 4], ['admin', 3], ['manager', 2], ['user', 1]])
@@ -13,7 +14,7 @@ const hasUser = (db, name) => db.one('SELECT id FROM user WHERE username=?', [na
 const conflict = (ctx, msg) => fail(ctx, 409, 4002, msg)
 const weak = (ctx, errors) => fail(ctx, 400, 4003, '密码不符合要求', { errors })
 
-async function organizationIds(ctx, updating = false) {
+async function organizationIds(ctx, { updating = false, tx } = {}) {
   const raw = ctx.body.organization_ids
   if (raw === undefined) return updating ? null : []
   if (!Array.isArray(raw)) return fail(ctx, 422, 4220, 'organization_ids 必须为数组')
@@ -21,21 +22,17 @@ async function organizationIds(ctx, updating = false) {
     return fail(ctx, 422, 4220, 'organization_ids 仅允许正整数')
   }
   const ids = [...new Set(raw.map(Number))].sort((a, b) => a - b)
-  if (ids.length && Number((await ctx.db.one('SELECT COUNT(*) AS n FROM organization WHERE id IN (?)', [ids])).n) !== ids.length) {
+  const count = 'SELECT COUNT(*) AS n FROM organization WHERE id IN (?)' + (tx ? ' LOCK IN SHARE MODE' : '')
+  if (ids.length && Number((await (tx ?? ctx.db).one(count, [ids])).n) !== ids.length) {
     return fail(ctx, 422, 4220, '存在无效的 organization_ids')
   }
   return ids
 }
 
-async function replaceOrganizations(db, id, ids) {
-  await db.query('DELETE FROM user_organization WHERE user_id=?', [id])
-  for (const org of ids) await db.query('INSERT INTO user_organization(user_id,organization_id) VALUES (?,?)', [id, org])
-}
-
 async function insertUser(db, fields, role, ids = []) {
   const { insertId: id } = await db.query('INSERT INTO user SET ?', [fields])
   await initializeAccount(db, id, role)
-  if (ids.length) await replaceOrganizations(db, id, ids)
+  await addMemberships(db, id, ids)
   return { ...fields, id }
 }
 
@@ -99,40 +96,63 @@ export async function batch(ctx) {
   return success ? { code: 0, data } : fail(ctx, 400, 4003, '批量创建失败，请查看失败详情', { data })
 }
 
-export async function update(ctx) {
-  const { body, db } = ctx
-  const row = isId(body.id) && await db.one('SELECT * FROM user WHERE id=?', [body.id])
-  if (!row) return missing(ctx)
-  const ids = await organizationIds(ctx, true)
-  if (ids !== null && !Array.isArray(ids)) return ids
-  if (!body.password && ids == null && !['nickname', 'email', 'status'].some(k => Object.hasOwn(body, k))) {
-    return invalid(ctx, '没有要更新的字段')
-  }
-  const changed = {}
-  if (body.password) {
-    const errors = passwordErrors(body.password, row)
-    if (errors.length) return weak(ctx, errors)
-    changed.password_hash = await hashPassword(body.password)
-  }
-  for (const key of ['nickname', 'email', 'status']) {
+const editable = ['nickname', 'email', 'status']
+
+function profileChanges(body, current) {
+  const changes = {}
+  for (const key of editable) {
     if (!Object.hasOwn(body, key)) continue
     const value = key === 'status' ? integer(body.status) : optional(body[key])
-    if (value !== row[key]) changed[key] = value
+    if (value !== current[key]) changes[key] = value
+  }
+  return changes
+}
+
+export async function update(ctx) {
+  const { body, db } = ctx
+  if (!isId(body.id)) return missing(ctx)
+  // Hash outside the write lock. Preserve the original order of validation
+  // and recheck the account and organizations once the transaction starts.
+  let passwordHash
+  if (body.password) {
+    const row = await db.one('SELECT username,email FROM user WHERE id=?', [body.id])
+    if (!row) return missing(ctx)
+    const ids = await organizationIds(ctx)
+    if (!Array.isArray(ids)) return ids
+    const errors = passwordErrors(body.password, row)
+    if (errors.length) return weak(ctx, errors)
+    passwordHash = await hashPassword(body.password)
   }
   try {
-    await db.transaction(async tx => {
-      if (Object.keys(changed).length) {
-        changed.updated_at = now()
-        await tx.query('UPDATE user SET ? WHERE id=?', [changed, row.id])
-        await tx.query('INSERT INTO user_info(user_id) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM user_info WHERE user_id=?)', [row.id, row.id])
+    return await db.transaction(async tx => {
+      const current = await tx.one(
+        'SELECT id,username,nickname,email,status,created_at,updated_at FROM user WHERE id=? FOR UPDATE', [body.id])
+      if (!current) return missing(ctx)
+      const ids = await organizationIds(ctx, { updating: true, tx })
+      if (ids !== null && !Array.isArray(ids)) return ids
+      if (!passwordHash && ids === null && !editable.some(key => Object.hasOwn(body, key))) {
+        return invalid(ctx, '没有要更新的字段')
       }
-      if (ids !== null) await replaceOrganizations(tx, row.id, ids)
-      if (changed.password_hash) await revokeUserSessions({ ...ctx, db: tx }, row.id)
-    })
+      const { id } = current
+      const changes = profileChanges(body, current)
+      if (passwordHash) {
+        const errors = passwordErrors(body.password, current)
+        if (errors.length) return weak(ctx, errors)
+        changes.password_hash = passwordHash
+      }
+      if (Object.keys(changes).length) {
+        changes.updated_at = now()
+        await tx.query('UPDATE user SET ? WHERE id=?', [changes, id])
+        await tx.query('INSERT INTO user_info(user_id) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM user_info WHERE user_id=?)', [id, id])
+      }
+      if (ids !== null) await replaceMemberships(tx, id, ids)
+      const data = await managed(tx, { ...current, ...changes })
+      if (passwordHash) await revokeUserSessions({ ...ctx, db: tx }, id)
+      return { code: 0, data }
+    }, { isolation: 'READ COMMITTED' })
   } catch {
     return fail(ctx, 500, 5000, '更新用户失败')
   }
-  return { code: 0, data: await managed(db, { ...row, ...changed }) }
 }
 
 export async function remove(ctx) {
