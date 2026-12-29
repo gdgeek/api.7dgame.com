@@ -24,10 +24,11 @@ function directory(query = {}, { role = 'admin', count = 3, phase = 'access', fa
       calls.push({ sql, args })
       if (sql.startsWith('SELECT id,username')) return rows
       if (sql.includes('auth_assignment')) {
-        assert.deepEqual(args, [rows.map(row => String(row.id))])
+        assert.deepEqual(args, [rows.map(row => row.id)])
+        assert.match(sql, /a.user_id=CAST\(u.id AS CHAR CHARACTER SET ascii\)/)
         assert.match(sql, /i.type=1/)
         return [
-          { user_id: '1 ', item_name: 'manager' }, { user_id: '1', item_name: 'user' },
+          { user_id: 1, item_name: 'manager', name: 'Manager' }, { user_id: '1', item_name: 'user' },
           { user_id: '02', item_name: 'admin' }, { user_id: '3', item_name: 'admin' }
         ]
       }

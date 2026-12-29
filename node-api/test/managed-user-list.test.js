@@ -62,9 +62,10 @@ test('a user page loads only public fields, roles and memberships in four querie
           }))
         }
         if (sql.includes('FROM auth_assignment')) {
-          assert.deepEqual(values, [ids.map(String)])
+          assert.deepEqual(values, [ids])
+          assert.match(sql, /a.user_id=CAST\(u.id AS CHAR CHARACTER SET ascii\)/)
           assert.match(sql, /i\.type\s*=\s*1/)
-          return [{ user_id:'1 ', item_name:'manager' }, { user_id:'1', item_name:'user' }]
+          return [{ user_id:1, item_name:'manager' }, { user_id:'1', item_name:'user' }]
         }
         assert.match(sql, /ORDER BY u\.user_id,\s*o\.title,\s*o\.id/)
         assert.deepEqual(values, [ids])

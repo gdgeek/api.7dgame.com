@@ -55,7 +55,7 @@ test('resource page projects shared file and author rows independently, includin
   }, {
     file: [{ id: 9, url: 'https://[ip]/test', filename: 'raw' }],
     user: [{ id: 5, username: 'actor', nickname: 'Name' }],
-    auth_assignment: [{ user_id: '5 ', name: 'Admin' }]
+    auth_assignment: [{ user_id: 5, name: 'Admin', item_name: 'admin' }]
   })
   const shared = { image: { id: 9 }, author: { roles: ['Admin'] } }
   assert.deepEqual(await list(), [
@@ -66,7 +66,7 @@ test('resource page projects shared file and author rows independently, includin
   assert.deepEqual(calls.find(x => x.sql.includes('FROM file ')).args, [[9,12]])
   assert.match(calls.at(-1).sql, /i\.name.*FROM auth_assignment/)
   assert.match(calls.at(-1).sql, /i\.type=1/)
-  assert.deepEqual(calls.at(-1).args, [['5']])
+  assert.deepEqual(calls.at(-1).args, [[5]])
 })
 
 test('nested phototype projections keep distinct authors and leave foreign resources unchanged', async () => {

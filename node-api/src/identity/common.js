@@ -48,17 +48,7 @@ export async function roleNames(db, id) {
   return roles.map(r => r.item_name)
 }
 
-export async function rolesByUser(db, ids) {
-  const result = new Map(ids.map(id => [String(id), []]))
-  if (!ids.length) return result
-  const roles = await db.query(
-    'SELECT a.user_id,a.item_name FROM auth_assignment a JOIN auth_item i ON i.name=a.item_name AND i.type=1 ' +
-    'WHERE a.user_id IN (?) ORDER BY a.user_id,a.item_name', [ids.map(String)])
-  // The legacy text column compares equal with trailing spaces. Only strip
-  // that padding from SQL matches, never coerce a different ID such as '01'.
-  for (const { user_id, item_name } of roles) result.get(String(user_id).replace(/ +$/, ''))?.push(item_name)
-  return result
-}
+export { rolesByUser } from './role-queries.js'
 
 // DeviceSnService rejects any privileged assignment, even if the item is
 // missing from the normal role view. Fold spelling only for this denial.

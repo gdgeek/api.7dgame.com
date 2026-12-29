@@ -1,3 +1,4 @@
+import { definedRolesByUser } from '../identity/role-queries.js'
 import { resourceCounts, moduleCounts } from './dependencies.js'
 import { decoded, revision } from './canonical.js'
 import { tagRelations } from './tag-relations.js'
@@ -115,10 +116,9 @@ export async function serializePage(ctx, type, rows) {
   }
   if (extra.includes('author')) {
     const authors = await db.query('SELECT id,nickname,username FROM user WHERE id IN (?)', [authorIds])
-    cache.authors = new Map(authors.map(({ id, username, nickname }) => [id, { username, nickname, roles: [] }]))
-    const roles = await db.query(`SELECT a.user_id,i.name FROM auth_item i JOIN auth_assignment a ON i.name=a.item_name
-      WHERE i.type=1 AND a.user_id IN (?)`, [authorIds.map(String)])
-    for (const row of roles) cache.authors.get(Number(row.user_id))?.roles.push(row.name)
+    const roles = await definedRolesByUser(db, authors.map(row => row.id))
+    cache.authors = new Map(authors.map(({ id, username, nickname }) =>
+      [id, { username, nickname, roles: roles.get(String(id)) }]))
   }
   if (extra.includes('image')) {
     const imageIds = rows.map(row => row.image_id).filter(Boolean)

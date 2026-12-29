@@ -313,6 +313,11 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       })
       assert.equal(preview.data.skipped_count, 1)
       assert.deepEqual(preview.data.targets.map(row => row.user_id), [14])
+      const page = await users({ db, query:{ pageSize:100, sort:'id', order:'asc' } })
+      for (const id of [12,13,14]) {
+        const detail = await users({ db, query:{ id } })
+        assert.deepEqual(page.data.find(row => row.id === id).roles, detail.data.roles)
+      }
     })
 
     await t.test('incomplete role configuration rolls back the failed account only', async () => {

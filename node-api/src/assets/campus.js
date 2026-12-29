@@ -1,3 +1,4 @@
+import { definedRolesByUser } from '../identity/role-queries.js'
 import { accountSaveOptions, ensureUserInfo } from '../identity/account-initialization.js'
 import { containsPattern } from '../sql-pattern.js'
 import { requireCredentials } from '../identity/auth.js'
@@ -30,14 +31,7 @@ async function members(ctx, orgId, search) {
   const users = await ctx.db.query(sql + ' ORDER BY u.username,u.id', args)
   const candidates = new Map()
   if (!users.length) return candidates
-  // Match direct role lookups under the assignment column's collation.
-  // Group by the actual account ID, never by coercing legacy text to a number.
-  const assignments = await ctx.db.query(
-    `SELECT u.id AS user_id,i.name FROM auth_assignment a JOIN auth_item i ON i.name=a.item_name AND i.type=1
-     JOIN user u ON a.user_id=CAST(u.id AS CHAR CHARACTER SET ascii)
-     WHERE u.id IN (?) ORDER BY u.id,a.item_name`, [users.map(user => user.id)])
-  const roleMap = new Map(users.map(user => [String(user.id), []]))
-  for (const role of assignments) roleMap.get(String(role.user_id)).push(role.name)
+  const roleMap = await definedRolesByUser(ctx.db, users.map(user => user.id))
   for (const row of users) {
     const roles = roleMap.get(String(row.id))
     const role = campusRole(ctx.user.roles, roles)
