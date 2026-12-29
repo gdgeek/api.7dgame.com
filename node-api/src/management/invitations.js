@@ -3,25 +3,43 @@ import { now } from '../identity/common.js'
 import { fail, invalid, string } from './contract.js'
 import { invitationQuota, invitationTtl } from './invitation-input.js'
 
+const batchSize = 64
+
+async function readInvitations(redis, keys) {
+  if (keys.length === 1) return [await redis.hgetall(keys[0])]
+  const replies = await redis.pipeline(keys.map(key => ['hgetall', key])).exec()
+  if (replies?.length !== keys.length) throw new Error('Incomplete invitation batch')
+  return replies.map(([error, data]) => {
+    if (error) throw error
+    return data
+  })
+}
+
 export async function invitations(ctx) {
   let cursor = '0'
-  const keys = new Set()
+  const seen = new Set()
   do {
     const [next, rows] = await ctx.redis.scan(cursor, 'MATCH', 'invite:*', 'COUNT', 100)
     cursor = next
-    for (const key of rows) keys.add(key)
+    for (const key of rows) seen.add(key)
   } while (cursor !== '0')
+
+  const keys = [...seen]
   const results = []
-  for (const key of keys) {
-    const data = await ctx.redis.hgetall(key)
-    if (data.quota == null) continue
-    const expiresAt = +data.expiresAt || 0
-    const remaining = +data.remaining || 0
-    results.push({ code: key.slice('invite:'.length), quota: +data.quota, remaining, expiresAt,
-      creatorId: data.creatorId ?? '', creatorName: data.creatorName ?? '', note: data.note ?? '',
-      createdAt: +data.createdAt || 0, status: expiresAt <= now() ? 'expired' : remaining <= 0 ? 'used_up' : 'active' })
+  const at = now()
+  for (let i = 0; i < keys.length; i += batchSize) {
+    const batch = keys.slice(i, i + batchSize)
+    const hashes = await readInvitations(ctx.redis, batch)
+    for (const [index, data] of hashes.entries()) {
+      if (data.quota == null) continue
+      const expiresAt = +data.expiresAt || 0
+      const remaining = +data.remaining || 0
+      results.push({ code: batch[index].slice('invite:'.length), quota: +data.quota, remaining, expiresAt,
+        creatorId: data.creatorId ?? '', creatorName: data.creatorName ?? '', note: data.note ?? '',
+        createdAt: +data.createdAt || 0, status: expiresAt <= at ? 'expired' : remaining <= 0 ? 'used_up' : 'active' })
+    }
   }
-  return results.sort((a, b) => b.createdAt - a.createdAt)
+  return results.sort((a, b) => b.createdAt - a.createdAt || (a.code < b.code ? -1 : a.code > b.code ? 1 : 0))
 }
 
 export async function invite(ctx) {

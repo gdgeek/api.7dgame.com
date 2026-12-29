@@ -1,6 +1,42 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { invite } from '../src/management/invitations.js'
+import { invitations, invite } from '../src/management/invitations.js'
+
+test('lists unique invitations in bounded batches, including empty scans and vanished hashes', async () => {
+  const names = Array.from({ length: 135 }, (_, i) => 'invite:' + String(i).padStart(3, '0')).reverse()
+  const scans = [['1', names.slice(0, 2)], ['2', []], ['0', [names[0], ...names, 'invite:gone', 'invite:incomplete']]]
+  const batches = []
+  const read = key => {
+    if (key === 'invite:gone') return {}
+    if (key === 'invite:incomplete') return { remaining: '1' }
+    return { quota: '3', remaining: '2', expiresAt: '4102444800', creatorId: '001', createdAt: key === 'invite:134' ? '3' : '2' }
+  }
+  const redis = {
+    async scan() { return scans.shift() },
+    async hgetall(key) { batches.push([key]); return read(key) },
+    pipeline(commands) {
+      assert.ok(commands.every(([op]) => op === 'hgetall'))
+      batches.push(commands.map(([, key]) => key))
+      return { exec: async () => commands.map(([, key]) => [null, read(key)]) }
+    }
+  }
+  const rows = await invitations({ redis })
+  assert.equal(rows.length, 135)
+  assert.equal(rows[0].code, '134')
+  assert.deepEqual(rows.slice(1).map(row => row.code), names.slice(1).reverse().map(key => key.slice(7)))
+  assert.ok(rows.every(row => row.creatorId === '001' && row.status === 'active'))
+  assert.deepEqual(batches.flat(), [...names, 'invite:gone', 'invite:incomplete'])
+  assert.ok(batches.length < 5 && batches.every(batch => batch.length <= 64))
+})
+
+test('fails the whole invitation list on a Redis command error', async () => {
+  const lost = new Error('hash read failed')
+  const redis = {
+    async scan() { return ['0', ['invite:first', 'invite:second']] },
+    pipeline() { return { exec: async () => [[null, { quota: '1' }], [lost, null]] } }
+  }
+  await assert.rejects(invitations({ redis }), error => error === lost)
+})
 
 function request(body, collisions = 0) {
   const calls = []
