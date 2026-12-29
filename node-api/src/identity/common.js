@@ -12,7 +12,7 @@ export const localDate = seconds => new Date((Number(seconds) + 8 * 3600) * 1000
 export const randomKey = (bytes = 24) => randomBytes(bytes).toString('base64url')
 export const digest = value => createHash('sha256').update(value).digest('hex')
 export const enabled = (value, fallback = false) => value == null || value === '' ? fallback : /^(1|true|yes|on)$/i.test(String(value).trim())
-export const isId = value => ['number', 'string'].includes(typeof value) && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(+value)
+export { isId } from './ids.js'
 export const secretMatches = (a, b) => typeof a === 'string' && typeof b === 'string' && !!a && timingSafeEqual(Buffer.from(digest(a)), Buffer.from(digest(b)))
 export const hashPassword = async value => (await bcrypt.hash(value, 12)).replace(/^\$2b\$/, '$2y$')
 export const verifyPassword = async (value, hash) => typeof value === 'string' && typeof hash === 'string' &&

@@ -14,6 +14,7 @@ import { registeredUpload } from '../src/assets/upload-registration.js'
 import { lifecycleRoutes } from '../src/identity/lifecycle.js'
 import { userRoutes } from '../src/identity/users.js'
 import { routes as educationRoutes } from '../src/education.js'
+import { routes as organizationRoutes } from '../src/organizations.js'
 import { error } from '../src/http.js'
 import { users } from '../src/management/queries.js'
 import { batch, changeRole, create, remove, update } from '../src/management/commands.js'
@@ -252,6 +253,34 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         for (const command of [update, remove, changeRole]) await assert.rejects(command(ctx), { status:401 })
         assert.deepEqual(await tx.one('SELECT nickname FROM user WHERE id=1'), original)
         assert.deepEqual(await tx.query("SELECT item_name FROM auth_assignment WHERE user_id='1'"), [{ item_name:'user' }])
+        throw rollback
+      }), err => err === rollback)
+    })
+
+    await t.test('all membership editors check the same locked set before changing data', async () => {
+      const rollback = new Error('discard membership changes')
+      await assert.rejects(db.transaction(async tx => {
+        await tx.query("INSERT INTO organization(id,name,title,created_at,updated_at) VALUES(7,'alpha','A',1,1),(12,'beta','B',1,1)")
+        const statuses = []
+        const ctx = { db:tx, user:{ id:2, roles:['admin'] }, env:{}, authorize:async () => true, status:n => statuses.push(n) }
+        const edit = (action, org, expected) => {
+          const route = 'v1/organization/' + action
+          const body = { user_id:1, organization_id:org, expected_organization_ids:expected }
+          return organizationRoutes[route]({ ...ctx, route, body })
+        }
+        const before = await tx.one('SELECT nickname FROM user WHERE id=1')
+        assert.equal((await edit('bind-user', 7, [])).code, 0)
+        assert.equal((await edit('bind-user', 12, [])).code, 4090)
+        assert.equal((await edit('bind-user', 12, ['7'])).code, 0)
+        assert.equal((await edit('unbind-user', 7, [7])).code, 4090)
+        const body = { id:1, nickname:'pending', organization_ids:[], expected_organization_ids:[7] }
+        assert.equal((await update({ ...ctx, body })).code, 4090)
+        assert.deepEqual(await tx.one('SELECT nickname FROM user WHERE id=1'), before)
+        assert.equal((await edit('unbind-user', 7, [12, '7', 12])).code, 0)
+        await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES('1','root')")
+        assert.equal((await edit('unbind-user', 12, [])).code, 2003)
+        assert.deepEqual(statuses, [409, 409, 409, 403])
+        assert.deepEqual(await tx.query('SELECT organization_id FROM user_organization WHERE user_id=1'), [{ organization_id:12 }])
         throw rollback
       }), err => err === rollback)
     })

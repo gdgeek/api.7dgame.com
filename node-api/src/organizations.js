@@ -1,6 +1,9 @@
 import { now, isId } from './identity/common.js'
 import { managementRoutes } from './management/dispatch.js'
-import { fail } from './management/contract.js'
+import { fail, stale } from './management/contract.js'
+import { targetRoles } from './identity/role-queries.js'
+import { matchesMemberships } from './management/organization-memberships.js'
+import { targetRestriction } from './management/role-policy.js'
 
 const ok = data => ({ code: 0, message: 'ok', data })
 const parse = value => [...new Set((Array.isArray(value) ? value : String(value ?? '').split(','))
@@ -21,28 +24,37 @@ async function list({ db, query }) {
     ' ORDER BY title,id', names.length ? [names] : []))
 }
 
+function invalidMembership(ctx, user, organization) {
+  const errors = {}
+  if (!user) errors.user_id = ['User Id是无效的。']
+  if (!organization) errors.organization_id = ['Organization Id是无效的。']
+  return invalid(ctx, errors)
+}
+
 async function membership(ctx, bind) {
   const { body, db } = ctx
   if ([body.user_id, body.organization_id].some(v => v == null || v === '')) return fail(ctx, 400,4000,'缺少必要参数: user_id, organization_id')
   const uid = localId(body.user_id), org = localId(body.organization_id)
-  const write = async tx => {
-    const errors = {}
-    if (!uid || (bind && !await tx.one('SELECT id FROM user WHERE id=? FOR UPDATE', [uid]))) {
-      errors.user_id = ['User Id是无效的。']
+  if (!bind && (!uid || !org)) return invalidMembership(ctx, uid, org)
+  return db.transaction(async tx => {
+    const target = uid && await tx.one('SELECT id FROM user WHERE id=? FOR UPDATE', [uid])
+    if (bind) {
+      const organization = org && await tx.one('SELECT id FROM organization WHERE id=? LOCK IN SHARE MODE', [org])
+      if (!target || !organization) return invalidMembership(ctx, target, organization)
     }
-    if (!org || (bind && !await tx.one('SELECT id FROM organization WHERE id=? LOCK IN SHARE MODE', [org]))) {
-      errors.organization_id = ['Organization Id是无效的。']
-    }
-    if (Object.keys(errors).length) return invalid(ctx, errors)
+    const data = { user_id:uid, organization_id:org }
+    // Unbinding an absent account remains an idempotent success.
+    if (!target) return ok(data)
+    const { defined } = await targetRoles(tx, uid)
+    if (targetRestriction(ctx.user.roles, defined)) return fail(ctx, 403, 2003, '没有权限执行此操作')
+    if (!await matchesMemberships(tx, uid, body.expected_organization_ids)) return stale(ctx)
     if (bind) {
       await tx.query('INSERT INTO user_organization (user_id,organization_id) VALUES (?,?) ON DUPLICATE KEY UPDATE user_id=user_id',[uid,org])
     } else {
       await tx.query('DELETE FROM user_organization WHERE user_id=? AND organization_id=?',[uid,org])
     }
-    return ok({ user_id: uid, organization_id: org })
-  }
-  // A missing link can always be unbound. Only binding needs both parents.
-  return bind ? db.transaction(write) : write(db)
+    return ok(data)
+  })
 }
 
 async function save(ctx, creating) {

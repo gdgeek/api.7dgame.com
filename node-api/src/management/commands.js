@@ -10,7 +10,7 @@ import { hashPassword, isId, now, randomKey } from '../identity/common.js'
 import { passwordErrors } from '../identity/password-policy.js'
 import { revokeUserSessions } from '../identity/auth.js'
 import { fail, invalid, missing, stale, string, validStatus } from './contract.js'
-import { addMemberships, organizationsExist, replaceMemberships } from './organization-memberships.js'
+import { addMemberships, matchesMemberships, organizationsExist, replaceMemberships } from './organization-memberships.js'
 import { managed } from './queries.js'
 import { highestLevel, matchesExpectedRoles, roleLevel, targetRestriction } from './role-policy.js'
 
@@ -21,15 +21,18 @@ const missingOrganization = ctx => fail(ctx, 422, 4220, '存在无效的 organiz
 
 class OrganizationRemoved extends Error {}
 
-async function organizationIds(ctx, { updating = false, tx } = {}) {
+async function organizationIds(ctx, { target, tx } = {}) {
   const raw = ctx.body.organization_ids
-  if (raw === undefined) return updating ? null : []
+  if (raw === undefined) return target == null ? [] : null
   if (!Array.isArray(raw)) return fail(ctx, 422, 4220, 'organization_ids 必须为数组')
   if (raw.some(v => !['number', 'string'].includes(typeof v) || !/^\d+$/.test(v) || !Number.isSafeInteger(+v) || +v < 1)) {
     return fail(ctx, 422, 4220, 'organization_ids 仅允许正整数')
   }
   const ids = [...new Set(raw.map(Number))].sort((a, b) => a - b)
   if (!await organizationsExist(tx ?? ctx.db, ids, { lock:!!tx })) return missingOrganization(ctx)
+  if (target != null && !await matchesMemberships(tx ?? ctx.db, target, ctx.body.expected_organization_ids, { preflight:!tx })) {
+    return stale(ctx)
+  }
   return ids
 }
 
@@ -165,8 +168,8 @@ export async function update(ctx) {
     if (!row) return missing(ctx)
     const { denial } = await targetAccess(ctx, db, row.id, { preflight:true })
     if (denial) return denial
-    const ids = await organizationIds(ctx)
-    if (!Array.isArray(ids)) return ids
+    const ids = await organizationIds(ctx, { target:row.id })
+    if (ids !== null && !Array.isArray(ids)) return ids
     if (!validStatus(body.status)) return invalid(ctx, '账号状态无效')
     const errors = passwordUpdateErrors(body, row)
     if (errors.length) return weak(ctx, errors)
@@ -180,7 +183,7 @@ export async function update(ctx) {
       if (!current) return missing(ctx)
       const { denial, assigned } = await targetAccess(operator, tx, current.id)
       if (denial) return denial
-      const ids = await organizationIds(ctx, { updating: true, tx })
+      const ids = await organizationIds(ctx, { target:current.id, tx })
       if (ids !== null && !Array.isArray(ids)) return ids
       if (!passwordHash && ids === null && !editable.some(key => Object.hasOwn(body, key))) {
         return invalid(ctx, '没有要更新的字段')

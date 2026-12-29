@@ -93,6 +93,31 @@ test('protected password updates deny before preflight feedback and check again 
   }
 })
 
+test('a membership change during password hashing stops the whole managed update', async () => {
+  for (const changedDuringHash of [false, true]) {
+    const reads = []
+    const db = {
+      transaction:work => work(db),
+      one:async () => ({ id:7, username:'fixture' }),
+      async query(sql, args) {
+        const actor = actorRows(sql, args)
+        if (actor) return actor
+        if (sql.includes('FROM auth_assignment')) return []
+        assert.match(sql, /^SELECT organization_id FROM user_organization/)
+        assert.deepEqual(args, [7])
+        reads.push(sql.endsWith('FOR UPDATE'))
+        return changedDuringHash && reads.length === 1 ? [] : [{ organization_id:3 }]
+      },
+    }
+    let status
+    const body = { id:7, nickname:'pending', password:changedDuringHash ? 'LocalSample!9-A73' : 'x',
+      organization_ids:[], expected_organization_ids:[] }
+    const reply = await update({ db, body, user:{ id:2, roles:['admin'] }, status:value => { status = value } })
+    assert.deepEqual([status, reply], [409, { code:4090, message:'账号权限或组织已变更，请刷新后重试' }])
+    assert.deepEqual(reads, changedDuringHash ? [false, true] : [false])
+  }
+})
+
 test('password changes use both addresses in preflight and recheck the current address under lock', async () => {
   for (const phase of ['current', 'replacement', 'concurrent']) {
     const addresses = { current:'river@example.invalid', replacement:'other@example.invalid', concurrent:'third@example.invalid' }

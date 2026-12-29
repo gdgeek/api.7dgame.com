@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { routes } from '../src/organizations.js'
 
-function fixture({ user = true, organization = true } = {}) {
+function fixture({ user = true, organization = true, role = 'user', memberships = [] } = {}) {
   const trace = []
   const db = {
     async transaction(work) {
@@ -13,7 +13,12 @@ function fixture({ user = true, organization = true } = {}) {
           if (sql.includes('FROM user WHERE')) return user ? { id:params[0] } : null
           return organization ? { id:+params[0], title:'Before', name:'group' } : null
         },
-        async query(sql) { trace.push(sql); return { affectedRows:1 } },
+        async query(sql) {
+          trace.push(sql)
+          if (sql.includes('FROM auth_assignment')) return [{ name:role, item_name:role }]
+          if (sql.startsWith('SELECT organization_id')) return memberships.map(organization_id => ({ organization_id }))
+          return { affectedRows:1 }
+        },
       })
       trace.push('commit')
       return response
@@ -24,7 +29,7 @@ function fixture({ user = true, organization = true } = {}) {
     const route = 'v1/organization/' + action
     let status = 200
     const result = await routes[route]({
-      route, body, db, env:{}, authorize:async () => true, status:code => { status = code },
+      route, body, db, user:{ id:2, roles:['admin'] }, env:{}, authorize:async () => true, status:code => { status = code },
     })
     return { status, ...result }
   }
@@ -51,8 +56,9 @@ test('binding holds the user and organization until the idempotent insert comple
   assert.equal(trace[0], 'begin')
   assert.match(trace[1], /FROM user WHERE id=\? FOR UPDATE$/)
   assert.match(trace[2], /FROM organization WHERE id=\? LOCK IN SHARE MODE$/)
-  assert.match(trace[3], /INSERT INTO user_organization .*ON DUPLICATE KEY UPDATE/)
-  assert.equal(trace[4], 'commit')
+  assert.match(trace[3], /FROM auth_assignment .*LOCK IN SHARE MODE$/)
+  assert.match(trace[4], /INSERT INTO user_organization .*ON DUPLICATE KEY UPDATE/)
+  assert.equal(trace[5], 'commit')
   const absent = fixture({ user:false, organization:false })
   const denied = await absent.run('bind-user', input)
   assert.equal(denied.status, 422)
@@ -74,6 +80,25 @@ test('unbind accepts an absent link and assigns validation errors to the supplie
     assert.deepEqual(Object.keys(result.errors),fields)
   }
   assert.equal(trace.filter(q => q.startsWith('DELETE')).length,1)
+})
+
+test('membership writes protect the target before comparing locked memberships', async () => {
+  const body = { user_id:4, organization_id:2, expected_organization_ids:[2] }
+  for (const action of ['bind-user', 'unbind-user']) {
+    const root = fixture({ role:'root' })
+    assert.deepEqual(await root.run(action, body), { status:403, code:2003, message:'没有权限执行此操作' })
+    assert.ok(!root.trace.some(q => q.includes('user_organization')))
+    const stale = fixture({ memberships:[1, 2] })
+    assert.deepEqual(await stale.run(action, body), { status:409, code:4090, message:'账号权限或组织已变更，请刷新后重试' })
+    assert.ok(stale.trace.some(q => q.endsWith('ORDER BY organization_id FOR UPDATE')))
+    assert.ok(!stale.trace.some(q => /^(INSERT|DELETE)/.test(q)))
+    const fresh = fixture({ memberships:[2, 12] })
+    assert.equal((await fresh.run(action, { ...body, expected_organization_ids:['12', 2, '2'] })).code, 0)
+    assert.equal(fresh.trace.filter(q => /^(INSERT|DELETE)/.test(q)).length, 1)
+  }
+  const absent = fixture({ user:false })
+  assert.equal((await absent.run('unbind-user', body)).code, 0)
+  assert.ok(!absent.trace.some(q => q.includes('user_organization')))
 })
 
 test('non-scalar organization and user IDs never reach a write', async () => {
