@@ -313,9 +313,37 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       }), err => err === rollback)
     })
 
+    // Direct handler tests must supply the same route grant as a request
+    // which passed the guard. Keep these grants local to the test accounts.
+    const grantPerson = async (conn, ...actions) => {
+      for (const action of actions) {
+        const name = '@restful/v1/person/' + action
+        await conn.query('INSERT IGNORE INTO auth_item (name,type) VALUES (?,2)', [name])
+        await conn.query("INSERT INTO auth_assignment (user_id,item_name) VALUES ('2',?)", [name])
+      }
+    }
+
+    await t.test('person edits stop when the administrator keeps only the route grant', async () => {
+      const rollback = new Error('discard changed administrator')
+      await assert.rejects(db.transaction(async tx => {
+        const route = 'v1/person/auth'
+        const ctx = { db:tx, route, error, user:{ id:2, roles:['admin'] }, body:{ id:1, auth:'manager' },
+          env:{}, status:n => assert.equal(n, 403) }
+        assert.equal((await userRoutes[route](ctx)).code, 2003)
+        await grantPerson(tx, 'auth')
+        await tx.query("DELETE FROM auth_assignment WHERE user_id='2' AND item_name='admin'")
+        await assert.rejects(userRoutes[route](ctx), { status:403, message:'权限不足' })
+        await tx.query('UPDATE user SET status=0 WHERE id=2')
+        await assert.rejects(userRoutes[route](ctx), { status:401 })
+        assert.deepEqual(await tx.query("SELECT item_name FROM auth_assignment WHERE user_id='1'"), [{ item_name:'user' }])
+        throw rollback
+      }), err => err === rollback)
+    })
+
     await t.test('both role editors reject an outdated selection before replacing assignments', async () => {
       const rollback = new Error('discard role changes')
       await assert.rejects(db.transaction(async tx => {
+        await grantPerson(tx, 'auth')
         const statuses = []
         const ctx = { db:tx, env:{}, user:{ id:2, roles:['admin'] }, error, status:n => statuses.push(n) }
         const edit = (role, expected_roles) => changeRole({ ...ctx, body:{ id:1, role, expected_roles } })
@@ -339,6 +367,9 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     await t.test('plugin management protects root by role definition and keeps assignment spelling in profiles', async () => {
       const rollback = new Error('discard protected accounts')
       await assert.rejects(db.transaction(async tx => {
+        await grantPerson(tx, 'auth', 'update', 'delete')
+        await tx.query("INSERT INTO user(id,username) VALUES(3,'fixture_delegate')")
+        await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES('3','root')")
         await tx.query("INSERT INTO user(id,username) VALUES(39,'fixture_protected'),(40,'fixture_peer')")
         await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES('39','user'),('39','ROOT'),('40','ADMIN'),('040','root')")
         const user = { id:2, roles:['admin'] }
@@ -374,6 +405,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
           await tx.query("INSERT INTO file(id,user_id,md5) VALUES(31,31,'owned'),(32,1,'other')")
           await tx.query("INSERT INTO user_info(user_id,avatar_id,gold,points) VALUES(31,31,1,2),(1,31,9,35),(1,32,11,71)")
           const handler = userRoutes[route] ?? remove
+          if (route === 'v1/person/delete') await grantPerson(tx, 'delete')
           const response = await handler({
             db:tx, route, env:{}, user:{ id:2, roles:['admin'] }, params:{ id:'31' }, body:{ id:31 }, error, status:assert.fail
           })
@@ -401,6 +433,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         await tx.query("INSERT INTO space(id,user_id,name,mesh_id,image_id) VALUES(36,1,'shared',36,36)")
         await tx.query("INSERT INTO edu_school(id,name,principal,image_id,created_at,updated_at) VALUES(36,'shared',1,36,NOW(),NOW())")
         const ctx = { db:tx, env:{}, user:{ id:2, roles:['admin'] }, body:{ id:36 }, params:{ id:'36' }, error }
+        await grantPerson(tx, 'delete')
         const person = 'v1/person/delete'
         for (const [table, column] of [['resource','file_id'], ['space','mesh_id'], ['verse','image_id'], ['edu_school','image_id']]) {
           let status
@@ -429,6 +462,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         await tx.query("INSERT INTO edu_school(id,principal,name,created_at,updated_at) VALUES(41,41,'a',NOW(),NOW()),(42,41,'b',NOW(),NOW())")
         await tx.query("INSERT INTO edu_class(id,school_id,name,created_at,updated_at) VALUES(41,41,'class',NOW(),NOW())")
         const ctx = { db:tx, env:{}, user:{ id:2, roles:['admin'] }, body:{ id:41 }, params:{ id:'41' }, error }
+        await grantPerson(tx, 'delete')
         const person = 'v1/person/delete'
         for (const id of [41, 42]) {
           let status
@@ -459,6 +493,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES('30','user')")
         await tx.query("INSERT INTO verse(id,author_id,updater_id,name) VALUES(30,1,30,'shared'),(31,30,30,'mine')")
         const ctx = { db:tx, env:{}, user:{ id:2, roles:['admin'] }, body:{ id:30 }, params:{ id:'30' }, error }
+        await grantPerson(tx, 'delete')
         const person = 'v1/person/delete'
         const blocked = async () => {
           let status
@@ -684,6 +719,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     })
 
     await t.test('unrelated legacy accounts can save missing profiles through different routes concurrently', async () => {
+      await grantPerson(db, 'update')
       const email = 'unverified@example.invalid'
       await db.query("INSERT INTO user (id,username,email) VALUES (6,'profile_a',NULL),(7,'profile_b',?)", [email])
       const results = await overlapInserts('INSERT INTO user_info', concurrent => {
@@ -703,6 +739,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       assert.deepEqual(await db.query('SELECT user_id FROM user_info WHERE user_id IN (6,7) ORDER BY user_id'),
         [{ user_id:6 }, { user_id:7 }])
       assert.deepEqual(await db.one('SELECT nickname FROM user WHERE id=6'), { nickname:'updated' })
+      await db.query("DELETE FROM auth_assignment WHERE user_id='2' AND item_name='@restful/v1/person/update'")
       assert.deepEqual(await db.one('SELECT email FROM user WHERE id=7'), { email:null })
     })
 

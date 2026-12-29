@@ -9,6 +9,7 @@ import { error } from '../src/http.js'
 import { verifyPassword } from '../src/identity/common.js'
 import { can } from '../src/identity/rbac.js'
 import { createAccount, userRoutes } from '../src/identity/users.js'
+import { actorRows } from './fixtures/management.js'
 
 const create = userRoutes['v1/person/create']
 const body = { username: 'new_local_person', password: 'Fixture-Only5' }
@@ -47,17 +48,51 @@ test('profile validation rejects invalid input before opening a write transactio
   }
 })
 
+test('person writes require the current account, route grant and administrator role under lock', async () => {
+  for (const action of ['auth', 'update', 'delete']) {
+    const route = 'v1/person/' + action
+    for (const change of ['inactive', 'revoked', 'demoted']) {
+      const db = {
+        transaction:work => work(db),
+        one:async () => assert.fail('unexpected target read'),
+        async query(sql, args) {
+          if (sql.startsWith('SELECT id,status FROM user WHERE id IN')) {
+            assert.match(sql, /ORDER BY id FOR UPDATE$/)
+            assert.deepEqual(args, [[1, 2]])
+            return [{ id:1, status:10 }, { id:2, status:change === 'inactive' ? 0 : 10 }]
+          }
+          if (sql.includes('WITH RECURSIVE ancestors')) {
+            assert.deepEqual(args[0], ['@restful/' + route, '@restful/v1/person/*', '@restful/v1/*', '@restful/*', '/*'])
+            if (change === 'revoked') return []
+          }
+          return actorRows(sql, args, change === 'demoted' ? 'manager' : 'admin') ?? assert.fail(sql)
+        },
+      }
+      const ctx = { route, db, error, env:{ IDENTITY_IAM_AUTHZ_ROUTE_INTEGRATION_ENABLED:'1' },
+        user:{ id:2, roles:['admin'] }, params:{ id:'1' }, body:{ id:1, auth:'manager', nickname:'edited' },
+        status:n => assert.equal(n, 403) }
+      if (change === 'revoked') {
+        assert.deepEqual(await userRoutes[route](ctx), { code:2003, message:'没有权限执行此操作' })
+      } else {
+        await assert.rejects(userRoutes[route](ctx), { status:change === 'inactive' ? 401 : 403 })
+      }
+    }
+  }
+})
+
 test('legacy assignment rejects unsupported roles without mutating permissions', async () => {
   const db = {
     transaction: async fn => fn(db),
     one: async () => ({ id: 42, username: 'example' }),
-    query: async sql => {
+    query: async (sql, args) => {
+      const actor = actorRows(sql, args, 'root')
+      if (actor) return actor
       assert.match(sql,/^SELECT a.item_name,i.name FROM auth_assignment .* LOCK IN SHARE MODE$/)
       return [{item_name:'user', name:'user'}]
     },
   }
   for (const auth of ['root','unknown','',true,[]]) {
-    const ctx = { db, error, user: { id:1, ...root }, body: {id:42,auth} }
+    const ctx = { db, error, user: { id:2, ...root }, body: {id:42,auth} }
     await assert.rejects(userRoutes['v1/person/auth'](ctx), { status: 400, message: '无效的权限' })
   }
 })

@@ -6,7 +6,7 @@ export function actorRows(sql, args, role = 'admin') {
     return [{ item_name:role, name:role }]
   }
   if (sql.includes('WITH RECURSIVE ancestors') && args[1] === '2') {
-    return args[0].filter(name => name.includes('plugin-user/') || name.startsWith('user-management.'))
+    return args[0].filter(name => name.includes('plugin-user/') || name.includes('person/') || name.startsWith('user-management.'))
       .map(name => ({ name, item_name:name }))
   }
 }

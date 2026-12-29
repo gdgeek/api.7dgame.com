@@ -5,6 +5,7 @@ import { replaceAccountRoles } from './role-assignment.js'
 import { targetRoles } from './role-queries.js'
 import { matchesExpectedRoles } from '../management/role-policy.js'
 import { stale } from '../management/contract.js'
+import { personWrite } from '../management/actor.js'
 import { error } from '../http.js'
 import { file } from '../assets/models.js'
 import { people, person } from './people.js'
@@ -143,9 +144,13 @@ async function create(ctx) {
   }
 }
 
+function requireAdmin(ctx) {
+  if (!ctx.user.roles.some(r => r === 'root' || r === 'admin')) ctx.error(403, '权限不足')
+}
+
 function admin(handler) {
   return ctx => {
-    if (!ctx.user.roles.some(r => r === 'root' || r === 'admin')) ctx.error(403, '权限不足')
+    requireAdmin(ctx)
     return handler(ctx)
   }
 }
@@ -165,13 +170,15 @@ async function assign(ctx, db, id, roles) {
 }
 
 function mutate(action) {
-  return admin(async ctx => {
-    if (sharedWrite(ctx)) return forwardSharedWrite(ctx)
-    const id = action === 'auth' ? ctx.body.id : ctx.params.id
-    if (!isId(id)) ctx.error(400, '缺乏 id 数据')
-    if (action === 'auth' && ctx.body.auth == null) ctx.error(400, '缺乏 auth 数据')
+  return admin(async request => {
+    if (sharedWrite(request)) return forwardSharedWrite(request)
+    const id = action === 'auth' ? request.body.id : request.params.id
+    if (!isId(id)) request.error(400, '缺乏 id 数据')
+    if (action === 'auth' && request.body.auth == null) request.error(400, '缺乏 auth 数据')
     const deleting = action === 'delete'
-    return ctx.db.transaction(async db => {
+    return personWrite(request, action, id, async ctx => {
+      requireAdmin(ctx)
+      const { db } = ctx
       const target = await db.one('SELECT id,username FROM user WHERE id=? FOR UPDATE', [id])
       if (!target) ctx.error(400, '没有user')
       if (+id === +ctx.user.id && action !== 'auth') ctx.error(400, deleting ? '不能删除自己' : '不能修改自己')
