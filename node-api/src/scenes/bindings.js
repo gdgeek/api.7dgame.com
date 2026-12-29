@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { validateFields } from '../assets/validation.js'
 import { isId } from '../identity/common.js'
+import { columnTextError } from '../mysql-text.js'
 import { validMysqlTime } from '../mysql-time.js'
 import { decoded, requestData } from './canonical.js'
 import { assertEditable, editable, filterFields } from './models.js'
@@ -39,6 +40,22 @@ export async function properties(ctx, action) {
   return (await db.query('SELECT id,`key`,info FROM property ORDER BY `key`,id')).map(propertyValue)
 }
 
+async function ensureNamedProperty(ctx, db, body) {
+  const key = typeof body.key === 'string' ? body.key.trim() : ''
+  if (!key || await columnTextError(db, 'property', 'key', key)) {
+    ctx.error(400, 'key must be a non-empty string of at most 255 characters')
+  }
+  // Only the dictionary key inherits the legacy column charset. The JSON
+  // value can contain supplementary characters even on older installations.
+  const info = body.info ?? null
+  if (info !== null && (typeof info !== 'string' || !info.isWellFormed() || Buffer.byteLength(info) > 65535)) {
+    ctx.error(400, 'info must be null or a string of at most 65535 bytes')
+  }
+  await db.query('INSERT INTO property (`key`,info) VALUES (?,?) ON DUPLICATE KEY UPDATE id=id',
+    [key, info === null ? null : JSON.stringify(info)])
+  return key
+}
+
 export async function changeProperty(ctx, action) {
   const body = ctx.body ?? {}
   const adding = action === 'add-property'
@@ -51,29 +68,18 @@ export async function changeProperty(ctx, action) {
   // looking up the property. Recheck under lock below in case access changed.
   if (!root) await assertEditable(ctx, 'verse', await scene(ctx, id))
   let propertyId = ctx.params.propertyId
-  let key, info
-  if (adding) {
-    if (Object.hasOwn(body, 'propertyId')) {
-      propertyId = requestData(ctx).propertyId
-      if (!Number.isSafeInteger(propertyId) || propertyId < 1) ctx.error(400, 'propertyId must be a positive integer')
-      if (!idOnly) ctx.error(400, 'Use propertyId or key with optional info, not both')
-    } else {
-      key = typeof body.key === 'string' ? body.key.trim() : ''
-      if (!key || !key.isWellFormed() || Array.from(key).length > 255) {
-        ctx.error(400, 'key must be a non-empty string of at most 255 characters')
-      }
-      info = body.info ?? null
-      if (info != null && (typeof info !== 'string' || !info.isWellFormed() || Buffer.byteLength(info) > 65535)) {
-        ctx.error(400, 'info must be null or a string of at most 65535 bytes')
-      }
-    }
+  const byKey = adding && !Object.hasOwn(body, 'propertyId')
+  if (adding && !byKey) {
+    propertyId = requestData(ctx).propertyId
+    if (!Number.isSafeInteger(propertyId) || propertyId < 1) ctx.error(400, 'propertyId must be a positive integer')
+    if (!idOnly) ctx.error(400, 'Use propertyId or key with optional info, not both')
   }
 
   // Lock properties before their scenes, including concurrent dictionary creation.
   for (let attempt = 1; ; attempt++) {
     try {
       return await ctx.db.transaction(async db => {
-        if (key) await db.query('INSERT INTO property (`key`,info) VALUES (?,?) ON DUPLICATE KEY UPDATE id=id', [key, info === null ? null : JSON.stringify(info)])
+        const key = byKey ? await ensureNamedProperty(ctx, db, body) : undefined
         const property = await db.one('SELECT id,`key`,info FROM property WHERE ' + (key ? '`key`' : 'id') + '=? FOR UPDATE', [key ?? propertyId])
         if (!property) ctx.error(404, 'Property not found')
         const row = await scene({ ...ctx, db }, id, true)
