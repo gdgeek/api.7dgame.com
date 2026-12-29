@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { validateFields } from '../assets/validation.js'
 import { isId } from '../identity/common.js'
+import { validMysqlTime } from '../mysql-time.js'
 import { decoded, requestData } from './canonical.js'
 import { assertEditable, editable, filterFields } from './models.js'
 import { positive, requireRoot } from './listing.js'
@@ -197,7 +198,6 @@ export async function spaceBinding(ctx, action) {
     if (!await editable({ ...ctx, db }, 'verse', verse)) ctx.error(403, 'You do not have permission to bind this verse.')
     // ActiveRecord retains the submitted scalar types until the next GET.
     const fields = { verse_id: body.verse_id ?? verseId, space_id: body.space_id ?? spaceId }
-    if (typeof body.created_at === 'string') fields.created_at = body.created_at
     const duplicate = () => {
       ctx.status(422)
       return [{ field: 'verse_id', message: 'Verse ID的值"' + verseId + '"已经被占用了。' }]
@@ -206,6 +206,13 @@ export async function spaceBinding(ctx, action) {
     // consumes a generated ID. The parent lock also serializes new bindings.
     if (create || row.verse_id !== verseId) {
       if (await db.one('SELECT id FROM verse_space WHERE verse_id=? FOR UPDATE', [verseId])) return duplicate()
+    }
+    if (typeof body.created_at === 'string') {
+      if (!await validMysqlTime(db, body.created_at, { timestamp: true })) {
+        ctx.status(422)
+        return [{ field: 'created_at', message: 'Created At是无效的。' }]
+      }
+      fields.created_at = body.created_at
     }
     try {
       if (create) {

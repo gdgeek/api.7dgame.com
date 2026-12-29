@@ -2,24 +2,7 @@ import { columnJSON, isRevisionJson } from './canonical.js'
 import { placementErrors } from './dependencies.js'
 import { validFileLink } from '../assets/file-link-write.js'
 import { columnTextError } from '../mysql-text.js'
-
-// Use the writer's session for legacy date formats, rounding and offsets.
-// Only created_at uses TIMESTAMP. A scene's updated_at is a DATETIME and
-// can legitimately be outside the signed 32-bit Unix timestamp range.
-async function validSceneTime(db, key, value) {
-  if (!value.isWellFormed() || !value.trim()) return false
-  const timestamp = key === 'created_at'
-  const { normalized, seconds } = await db.one(timestamp
-    ? 'SELECT normalized, UNIX_TIMESTAMP(normalized) AS seconds FROM (SELECT CAST(? AS DATETIME) AS normalized) AS parsed'
-    : 'SELECT CAST(? AS DATETIME) AS normalized', [value])
-  if (!normalized || /^\d{4}-(?:00-|\d{2}-00)/.test(normalized)) return false
-  if (timestamp && !(seconds >= 1 && seconds <= 2147483647)) return false
-  if (value === normalized) return true
-  // CAST can keep a valid prefix and discard the rest. Read the diagnostics
-  // immediately on the same transaction, allowing legacy separator warnings.
-  const warnings = await db.query('SHOW WARNINGS')
-  return !warnings.some(warning => Number(warning.Code) === 1292)
-}
+import { validMysqlTime } from '../mysql-time.js'
 
 export async function sceneFields(ctx, type, payload, row = {}) {
   const { body } = ctx
@@ -76,7 +59,7 @@ export async function sceneFields(ctx, type, payload, row = {}) {
   for (const [key, label] of [['created_at', 'Created At'], ['updated_at', 'Updated At']]) {
     if (key === 'created_at' ? !row.id : type !== 'verse') continue
     if (typeof body[key] !== 'string') continue
-    if (await validSceneTime(ctx.db, key, body[key])) fields[key] = body[key]
+    if (await validMysqlTime(ctx.db, body[key], { timestamp: key === 'created_at' })) fields[key] = body[key]
     else errors[key] = [label + '是无效的。']
   }
   return { fields, errors }
