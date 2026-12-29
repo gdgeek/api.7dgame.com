@@ -6,6 +6,7 @@ import { targetRoles } from './role-queries.js'
 import { matchesExpectedRoles } from '../management/role-policy.js'
 import { stale } from '../management/contract.js'
 import { personWrite } from '../management/actor.js'
+import { isStorableJson } from '../mysql-json.js'
 import { error } from '../http.js'
 import { file } from '../assets/models.js'
 import { people, person } from './people.js'
@@ -69,6 +70,8 @@ async function verify(ctx) {
 
 async function update(ctx) {
   if (sharedWrite(ctx)) {
+    // Structured values are serialized again before reaching Identity.
+    if (ctx.body.info !== undefined && !isStorableJson(ctx.body.info)) ctx.error(400, '用户资料无效')
     const response = await forwardSharedWrite(ctx)
     const profile = response.data?.userInfo
     if (profile?.avatar) profile.avatar = file(ctx, profile.avatar)

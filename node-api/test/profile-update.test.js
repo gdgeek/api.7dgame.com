@@ -95,6 +95,17 @@ test('profile JSON text preserves apostrophes and matches structured info', asyn
   assert.deepEqual((await update({ info:"{'legacy':[1,null]}" })).data.userInfo.info, { legacy:[1, null] })
 })
 
+test('profile info rejects values that cannot be stored before changing the nickname', async () => {
+  const deep = Array.from({ length:101 }).reduce(value => [value], 'ok')
+  for (const info of [{ a:'\uD800' }, [{ ['\uDFFF']:true }], deep, { ['x'.repeat(65536)]:1 },
+    { n:Infinity }, '{"n":1e400}']) {
+    const { update, statements, state } = fixture()
+    await assert.rejects(update({ info, nickname:'pending' }), { status:400, message:'用户资料无效' })
+    assert.deepEqual(statements, [])
+    assert.equal(state().authenticated.nickname, 'older')
+  }
+})
+
 test('explicit null or empty profile fields remain distinct from omitted fields', async () => {
   for (const nickname of [null, '', 'changed']) {
     const { update, state } = fixture()

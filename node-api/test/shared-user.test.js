@@ -193,6 +193,15 @@ test('IAM token reuse is opt-in for shared revocation only, with explicit creden
   assert.equal(revoked, 6)
 })
 
+test('profile writes reject numeric overflow before forwarding would change it to null', async t => {
+  const { call, requests } = fixture(t)
+  const input = JSON.parse('{"info":{"amount":1e400}}')
+  for (const [method, path] of [['PUT', 'user/update'], ['PUT', 'user/7'], ['PATCH', 'user/7']]) {
+    await assert.rejects(call(method, '/v1/' + path, input), { status:400, message:'用户资料无效' })
+  }
+  assert.equal(requests.length, 0)
+})
+
 test('write aliases preserve action, original body, URL params, subject, idempotency key and business status', async t => {
   const { ctx, call, requests, response } = fixture(t)
   const input = { id: 13, expected_roles: ['user'], expected_organization_ids: [3], action: 'v1/auth/touch' }

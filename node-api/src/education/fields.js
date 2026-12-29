@@ -1,4 +1,5 @@
 import { pick } from '../assets/models.js'
+import { isStorableJson } from '../mysql-json.js'
 
 const labels = {
   name:'名字', description:'描述', info:'Info', image_id:'Image ID', user_id:'User ID',
@@ -10,16 +11,6 @@ export const references = Object.freeze({
 })
 
 const empty = v => v == null || typeof v === 'string' && !v.trim() || Array.isArray(v) && !v.length
-
-// MySQL JSON supports supplementary characters even on legacy tables.
-// Reject malformed keys and values before stringify escapes lone surrogates.
-function validInfo(value, depth = 0) {
-  if (typeof value === 'string') return value.isWellFormed()
-  if (value == null || typeof value !== 'object') return true
-  if (depth >= 100) return false
-  return Object.keys(value).every(key => key.isWellFormed() && Buffer.byteLength(key) <= 65535 &&
-    validInfo(value[key], depth + 1))
-}
 
 async function textError(db, type, field, value) {
   if (typeof value !== 'string' || !value.isWellFormed()) return '必须是一条字符串。'
@@ -49,7 +40,7 @@ export async function educationFields(db, type, config, existing, body) {
     const value = fields[field]
     if (value == null || errors.some(e => e.field === field)) continue
     if (field === 'info') {
-      if (validInfo(value)) fields.info = JSON.stringify(value)
+      if (isStorableJson(value)) fields.info = JSON.stringify(value)
       else invalid(field,'必须是有效的 JSON。')
     } else if (Object.hasOwn(references,field)) {
       if (!['string','number'].includes(typeof value) || !/^\s*[+-]?\d+\s*$/.test(value)) invalid(field,'必须是整数。')

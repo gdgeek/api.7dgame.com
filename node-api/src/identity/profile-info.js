@@ -1,3 +1,5 @@
+import { isStorableJson } from '../mysql-json.js'
+
 function parse(text) {
   try { return JSON.parse(text) } catch { return undefined }
 }
@@ -11,5 +13,5 @@ export function decodeProfileInfo(value) {
     value = parse(text)
     if (value === undefined && text.includes("'")) value = parse(text.replaceAll("'", '"'))
   }
-  return value !== null && typeof value === 'object' ? value : undefined
+  return value !== null && typeof value === 'object' && isStorableJson(value) ? value : undefined
 }
