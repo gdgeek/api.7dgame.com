@@ -6,7 +6,8 @@ import { AccountConflict, findUsername, writeAccountRow } from '../identity/acco
 import { replaceAccountRoles } from '../identity/role-assignment.js'
 import { targetRoles } from '../identity/role-queries.js'
 import { nicknameValidator, validNickname } from '../identity/nickname.js'
-import { hashPassword, isId, now, passwordErrors, randomKey } from '../identity/common.js'
+import { hashPassword, isId, now, randomKey } from '../identity/common.js'
+import { passwordErrors } from '../identity/password-policy.js'
 import { revokeUserSessions } from '../identity/auth.js'
 import { fail, invalid, missing, string, validStatus } from './contract.js'
 import { addMemberships, organizationsExist, replaceMemberships } from './organization-memberships.js'
@@ -148,6 +149,11 @@ async function targetAccess(ctx, db, id, { preflight = false, assigning = false 
   return roles
 }
 
+// Use the same identifiers before hashing and again on the locked row.
+function passwordUpdateErrors(body, { username, email }) {
+  return passwordErrors(body.password, { username, email, newEmail:optional(body.email) })
+}
+
 export async function update(ctx) {
   const { body, db } = ctx
   if (!isId(body.id)) return missing(ctx)
@@ -162,7 +168,7 @@ export async function update(ctx) {
     const ids = await organizationIds(ctx)
     if (!Array.isArray(ids)) return ids
     if (!validStatus(body.status)) return invalid(ctx, '账号状态无效')
-    const errors = passwordErrors(body.password, row)
+    const errors = passwordUpdateErrors(body, row)
     if (errors.length) return weak(ctx, errors)
     passwordHash = await hashPassword(body.password)
   }
@@ -183,7 +189,7 @@ export async function update(ctx) {
       const { id } = current
       const changes = profileChanges(body, current)
       if (passwordHash) {
-        const errors = passwordErrors(body.password, current)
+        const errors = passwordUpdateErrors(body, current)
         if (errors.length) return weak(ctx, errors)
         changes.password_hash = passwordHash
       }

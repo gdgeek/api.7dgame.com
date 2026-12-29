@@ -93,6 +93,34 @@ test('protected password updates deny before preflight feedback and check again 
   }
 })
 
+test('password changes use both addresses in preflight and recheck the current address under lock', async () => {
+  for (const phase of ['current', 'replacement', 'concurrent']) {
+    const addresses = { current:'river@example.invalid', replacement:'other@example.invalid', concurrent:'third@example.invalid' }
+    const preflight = { id:7, username:'learner', email:addresses[phase] }
+    const current = phase === 'concurrent' ? { ...preflight, email:'river@example.invalid' } : preflight
+    const db = {
+      one:async () => preflight,
+      query:async () => [],
+      transaction:async work => {
+        transactions++
+        return work({
+          one:async () => current,
+          query:async (sql, args) => {
+            assert.match(sql.trim(), /^(WITH|SELECT)/)
+            return actorRows(sql, args) ?? []
+          }
+        })
+      },
+    }
+    let status, transactions = 0
+    const body = { id:7, password:'WarmRiver?2', email:phase === 'replacement' ? '  RIVER@example.invalid ' : 'new@example.invalid' }
+    const result = await update({ db, body, user:{ id:2, roles:['admin'] }, status:n => { status = n } })
+    assert.equal(status, 400)
+    assert.deepEqual(result, { code:4003, message:'密码不符合要求', errors:['密码不能包含用户名或邮箱信息'] })
+    assert.equal(transactions, phase === 'concurrent' ? 1 : 0)
+  }
+})
+
 test('an invalid account state never changes the profile or organization memberships', async () => {
   for (const status of [null, '', [], true, 1, 10.5, '10x', '0x', 32768]) {
     const { run, writes } = fixture()
