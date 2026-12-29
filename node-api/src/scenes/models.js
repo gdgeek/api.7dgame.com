@@ -1,10 +1,13 @@
 import { metaResources, verseMetaLinks } from './meta-relations.js'
 import { spacesByVerse } from './space-relations.js'
+import { metasByVerse, resourcesByVerse } from './verse-contents.js'
 import { definedRolesByUser } from '../identity/role-queries.js'
 import { resourceCounts, moduleCounts } from './dependencies.js'
 import { decoded, revision } from './canonical.js'
 import { tagRelations } from './tag-relations.js'
-import { file, resource, space } from '../assets/models.js'
+import { file, space } from '../assets/models.js'
+
+export { verseResources } from './verse-contents.js'
 
 export const publicScene = `EXISTS (SELECT 1 FROM verse_property vp
   JOIN property p ON p.id=vp.property_id WHERE vp.verse_id=verse.id AND p.\`key\`='public')`
@@ -104,6 +107,10 @@ export async function relatedVerses(ctx, rows, query) {
   return rows.map(row => projected.get(row.id))
 }
 
+function projectedMetas(ctx, ids, query) {
+  return metasByVerse(ctx.db, ids, rows => serializePage(ctx, 'meta', rows, { query, detail:true }))
+}
+
 // List pages can include up to 100 scenes. Prefetch only the requested relations,
 // with a per-page lifetime so another user's permission decisions cannot leak.
 export async function serializePage(ctx, type, rows, { query = ctx.query, detail = false } = {}) {
@@ -129,6 +136,8 @@ export async function serializePage(ctx, type, rows, { query = ctx.query, detail
     cache.editable = await editableVerseIds(ctx, rows, { groups:includes('editable') || includes('viewable') })
     if (extra.includes('tags') || extra.includes('verseTags')) cache.tagRelations = await tagRelations(db, ids, extra)
     if (extra.includes('space')) cache.spaces = await spacesByVerse(ctx, ids, nested(query, 'space'))
+    if (extra.includes('metas')) cache.metas = await projectedMetas(ctx, ids, nested(query, 'metas'))
+    if (extra.includes('resources')) cache.resources = await resourcesByVerse(ctx, ids, nested(query, 'resources'))
     cache.public = new Set()
     if (extra.includes('public') || (includes('viewable') && cache.editable.size < rows.length)) {
       const visible = await db.query(`SELECT id FROM verse WHERE id IN (?) AND ${publicScene}`, [ids])
@@ -229,24 +238,19 @@ export async function serialize(ctx, type, row, query = ctx.query, cache = {}) {
     }
   }
   if (verse && extra.includes('metas')) {
-    const metas = await db.query('SELECT * FROM meta WHERE id IN (SELECT meta_id FROM verse_meta WHERE verse_id=?)', [id])
-    result.metas = []
-    for (const meta of metas) result.metas.push(await serialize(ctx, 'meta', meta, nested(query, 'metas')))
+    const metas = cache.metas ?? await projectedMetas(ctx, [id], nested(query, 'metas'))
+    result.metas = metas.get(id)
   }
   if (!verse && 'resources' in result) {
     const resources = cache.resources ?? await metaResources(ctx, [id], nested(query, 'resources'))
     result.resources = resources.get(id)
   }
   if (verse && extra.includes('resources')) {
-    const resources = await db.query(verseResources, [id])
-    result.resources = []
-    for (const r of resources) result.resources.push(await resource(ctx, r, nested(query, 'resources')))
+    const resources = cache.resources ?? await resourcesByVerse(ctx, [id], nested(query, 'resources'))
+    result.resources = resources.get(id)
   }
   return Object.keys(result).length ? result : []
 }
-
-export const verseResources = `SELECT DISTINCT r.* FROM resource r JOIN meta_resource mr ON mr.resource_id=r.id
-  JOIN verse_meta vm ON vm.meta_id=mr.meta_id WHERE vm.verse_id=?`
 
 export const metaIds = data => [...moduleCounts(data).keys()]
 export const resourceIds = data => [...resourceCounts(data).keys()]
