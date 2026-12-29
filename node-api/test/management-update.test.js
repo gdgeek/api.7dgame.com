@@ -93,6 +93,16 @@ test('protected password updates deny before preflight feedback and check again 
   }
 })
 
+test('an invalid account state never changes the profile or organization memberships', async () => {
+  for (const status of [null, '', [], true, 1, 10.5, '10x', '0x', 32768]) {
+    const { run, writes } = fixture()
+    assert.deepEqual(await run({ status, nickname:'not saved', organization_ids:[] }), {
+      status:400, data:{ code:4001, message:'账号状态无效' }
+    })
+    assert.deepEqual(writes, [])
+  }
+})
+
 test('an account removed before the membership write returns the existing missing-user response', async () => {
   const { run, writes } = fixture({ current:null })
   assert.deepEqual(await run({ organization_ids:[] }), { status:404, data:{ code:4004, message:'用户不存在' } })

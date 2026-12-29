@@ -5,6 +5,18 @@ import { batch, changeRole, create, remove, update } from '../src/management/com
 
 const commands = { 'update-user':update, 'delete-user':remove, 'change-role':changeRole }
 
+test('invalid status is a validation error before hashing or creating any account', async () => {
+  let status = 200
+  const entry = { username:'learner', role:'user', password:'Fixture-Only5', status:'10x' }
+  const ctx = { db:{ one:async () => null, transaction:assert.fail }, user:{ id:2, roles:['admin'] },
+    status:n => { status = n }, body:entry }
+  assert.deepEqual(await create(ctx), { code:4001, message:'账号状态无效' })
+  assert.equal(status, 400)
+  const result = await batch({ ...ctx, body:{ users:[entry] } })
+  assert.equal(result.code, 4003)
+  assert.deepEqual(result.data.results, [{ index:0, username:'learner', success:false, error:'账号状态无效' }])
+})
+
 test('single and batch creation stop when access is withdrawn during preparation', async () => {
   for (const command of [create, batch]) {
     const statements = []

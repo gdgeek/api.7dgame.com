@@ -2,6 +2,10 @@
 export const string = value => typeof value === 'string' ? value : ''
 export const integer = value => ['string', 'number'].includes(typeof value) ? Number.parseInt(value, 10) || 0 : 0
 
+// Status is a two-state command, not a numeric filter. Missing means use
+// the default on creation and leave the current state untouched on update.
+export const validStatus = value => value === undefined || value === 0 || value === 10 || value === '0' || value === '10'
+
 export function fail(ctx, status, code, message, extra = {}) {
   ctx.status(status)
   return { code, message, ...extra }

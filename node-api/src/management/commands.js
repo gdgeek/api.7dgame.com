@@ -8,7 +8,7 @@ import { targetRoles } from '../identity/role-queries.js'
 import { nicknameValidator, validNickname } from '../identity/nickname.js'
 import { hashPassword, isId, now, passwordErrors, randomKey } from '../identity/common.js'
 import { revokeUserSessions } from '../identity/auth.js'
-import { fail, integer, invalid, missing, string } from './contract.js'
+import { fail, invalid, missing, string, validStatus } from './contract.js'
 import { addMemberships, organizationsExist, replaceMemberships } from './organization-memberships.js'
 import { managed } from './queries.js'
 import { highestLevel, roleLevel, targetRestriction } from './role-policy.js'
@@ -45,7 +45,7 @@ async function insertUser(db, fields, role, ids = []) {
 async function userFields(body) {
   const time = now()
   return { username: body.username, nickname: optional(body.nickname), email: optional(body.email), password_hash: await hashPassword(body.password),
-    auth_key: randomKey(), status: integer(body.status ?? 10), created_at: time, updated_at: time }
+    auth_key: randomKey(), status: Number(body.status ?? 10), created_at: time, updated_at: time }
 }
 
 export async function create(ctx) {
@@ -53,6 +53,7 @@ export async function create(ctx) {
   const ids = await organizationIds(ctx)
   if (!Array.isArray(ids)) return ids
   if (!string(body.username) || !string(body.password)) return invalid(ctx, '用户名和密码不能为空')
+  if (!validStatus(body.status)) return invalid(ctx, '账号状态无效')
   const errors = passwordErrors(body.password, { username: body.username, email: optional(body.email) })
   if (errors.length) return weak(ctx, errors)
   if (await findUsername(db, body.username)) return conflict(ctx, 'username')
@@ -77,6 +78,7 @@ async function createBatchRow(ctx, entry, username, { ids, level, acceptsNicknam
   if (!username || Array.from(username).length > 64) return { error:'用户名不能为空且不超过64字符' }
   const errors = passwordErrors(entry.password, { username, email:optional(entry.email) })
   if (errors.length) return { error:errors.join('；') }
+  if (!validStatus(entry.status)) return { error:'账号状态无效' }
   const { role } = entry
   if (!roleLevel(role) || role === 'root') return { error:'角色无效或不允许分配 root' }
   if (roleLevel(role) > level) return { error:rankError }
@@ -129,7 +131,7 @@ function profileChanges(body, current) {
   const changes = {}
   for (const key of editable) {
     if (!Object.hasOwn(body, key)) continue
-    const value = key === 'status' ? integer(body.status) : optional(body[key])
+    const value = key === 'status' ? Number(body.status) : optional(body[key])
     if (value !== current[key]) changes[key] = value
   }
   // Verification belongs to the address that was verified, as in Identity.
@@ -159,6 +161,7 @@ export async function update(ctx) {
     if (denial) return denial
     const ids = await organizationIds(ctx)
     if (!Array.isArray(ids)) return ids
+    if (!validStatus(body.status)) return invalid(ctx, '账号状态无效')
     const errors = passwordErrors(body.password, row)
     if (errors.length) return weak(ctx, errors)
     passwordHash = await hashPassword(body.password)
@@ -176,6 +179,7 @@ export async function update(ctx) {
       if (!passwordHash && ids === null && !editable.some(key => Object.hasOwn(body, key))) {
         return invalid(ctx, '没有要更新的字段')
       }
+      if (!validStatus(body.status)) return invalid(ctx, '账号状态无效')
       const { id } = current
       const changes = profileChanges(body, current)
       if (passwordHash) {
