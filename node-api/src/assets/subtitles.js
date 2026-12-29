@@ -4,6 +4,7 @@ import { containsPattern } from '../sql-pattern.js'
 import { decoded } from './models.js'
 import { requireManagement, subtitlesEnabled } from './access.js'
 import { downloadRange, storagePath, storageUrl } from './storage.js'
+import { storageAddress } from './storage-address.js'
 import { buckets, credentials } from './cloud.js'
 import { currentSnapshot } from '../scenes/snapshots.js'
 import { viewable } from '../scenes/models.js'
@@ -46,10 +47,8 @@ function location(ctx, owner, file) {
   }
   if (file.key !== file.md5 + '.json') ctx.error(422, '字幕文件记录与 JSON 内容不匹配。')
   const key = prefix + file.key
-  const url = URL.parse(file.url, 'http://local.invalid')
-  for (const bucket of ['store', 'raw']) {
-    if (url?.pathname === '/storage/' + bucket + '/' + key) return { bucket, key }
-  }
+  const { url, bucket: localBucket, key: localKey, malformed } = storageAddress(ctx.env, file.url)
+  if (!malformed && ['store', 'raw'].includes(localBucket) && localKey === key) return { bucket: localBucket, key }
   for (const [bucket, config] of Object.entries(buckets(ctx.env))) {
     if (config.bucket && config.region && url?.hostname === cosHost(config) && url.pathname === '/' + key) {
       return { bucket, key, config }

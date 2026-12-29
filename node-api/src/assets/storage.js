@@ -5,6 +5,7 @@ import { resolve, basename, dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import mime from 'mime-types'
 import { requireManagement } from './access.js'
+import { isStorageBucket, storageBase } from './storage-address.js'
 import { registeredUpload } from './upload-registration.js'
 import readings from './transliteration.json' with { type: 'json' }
 
@@ -28,7 +29,6 @@ function asciiFilename(filename) {
   return result.replace(/[%/\\]/g, '_').replaceAll('"', '\\"')
 }
 
-const buckets = ['raw', 'store', 'temp', 'derived']
 const publicBuckets = ['store', 'derived']
 const unsafe = value => /[\x00-\x1f\x7f\\]|\.\./.test(value) || value.split('/').includes('.')
 const trimPath = value => String(value).replace(/^\/+|\/+$/g, '')
@@ -40,12 +40,11 @@ const exists = path => lstat(path).catch(err => {
 
 export function storageUrl(ctx, bucket, key) {
   if (!publicBuckets.includes(bucket)) return null
-  const base = (ctx.env.LOCAL_STORAGE_PUBLIC_BASE_URL || '/storage').replace(/\/+$/, '')
-  return [base, bucket, ...key.split('/').map(encode)].join('/')
+  return [storageBase(ctx.env), bucket, ...key.split('/').map(encode)].join('/')
 }
 
 export async function storagePath(ctx, bucket, key, write = false) {
-  if (!buckets.includes(bucket)) ctx.error(400, '非法存储桶')
+  if (!isStorageBucket(bucket)) ctx.error(400, '非法存储桶')
   key = trimPath(key)
   if (!key || unsafe(key)) ctx.error(400, '非法文件路径')
   const root = resolve(ctx.env.LOCAL_STORAGE_ROOT || 'storage')
@@ -189,7 +188,7 @@ async function uploadFile(ctx) {
     if (!['raw', 'store'].includes(bucket) || directory !== 'subtitles/' + ctx.user.id ||
         filename !== md5 + '.json' || !validDigest) ctx.error(403, 'Invalid subtitle upload scope.')
   }
-  if (!buckets.includes(bucket)) ctx.error(400, '非法存储桶')
+  if (!isStorageBucket(bucket)) ctx.error(400, '非法存储桶')
   const key = directory ? directory + '/' + filename : filename
   if (head) {
     const registered = validDigest && await registeredUpload(ctx, { bucket, key, filename, md5 })

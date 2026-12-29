@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import AdmZip from 'adm-zip'
 import { error } from '../src/http.js'
 import { routes } from '../src/assets/index.js'
+import { fillFileAttributes } from '../src/assets/crud.js'
 import { compactData, file, resource } from '../src/assets/models.js'
 import { tokenPolicy } from '../src/assets/cloud.js'
 import { parseSrt, publicUrl, readSubtitle, signedDownloadUrl, subtitleJson } from '../src/assets/subtitles.js'
@@ -258,6 +259,45 @@ test('subtitle SRT normalization preserves PHP bytes and detects changed files',
   await assert.rejects(readSubtitle(ctx, 8, row), { status: 422 })
   await writeFile(join(root, 'store', result.key), 'changed')
   await assert.rejects(readSubtitle(ctx, 7, row), { status: 422 })
+})
+
+test('configured storage URLs preserve subtitle ownership, private buckets and file access checks', async t => {
+  const root = await scratch(t)
+  const json = '{"version":1,"cues":[]}'
+  const md5 = createHash('md5').update(json).digest('hex')
+  const key = md5 + '.json', path = 'subtitles/7/' + key
+  const ctx = context({ req: { headers: { host: 'localhost' } } })
+  ctx.env.LOCAL_STORAGE_ROOT = root
+  ctx.env.DEPLOYMENT_MODE = 'local'
+  ctx.env.LEGACY_RATE_LIMIT_STORAGE = 'yii-request'
+  const db = {
+    transaction: work => work(db),
+    one: async sql => {
+      assert.match(sql, /FROM auth_assignment/)
+      return null
+    },
+    query: assert.fail
+  }
+  ctx.db = db
+  for (const bucket of ['store', 'raw']) {
+    await mkdir(join(root, bucket, 'subtitles/7'), { recursive: true })
+    await writeFile(join(root, bucket, path), json)
+  }
+  for (const base of ['/storage', '/api/storage', '/storage/media', 'https://cdn.invalid/static']) {
+    ctx.env.LOCAL_STORAGE_PUBLIC_BASE_URL = base + '/'
+    const url = base + '/store/' + path
+    const row = { key, md5, url: url + '?ts=1' }
+    assert.equal(await readSubtitle(ctx, 7, row, true), json)
+    assert.equal(publicUrl(ctx, 7, row), base.startsWith('/') ? 'http://localhost' + url : url)
+    await assert.rejects(readSubtitle(ctx, 8, row), { status: 422 })
+    const privateRow = { ...row, url: base + '/raw/' + path }
+    assert.equal(publicUrl(ctx, 7, privateRow), null)
+    assert.equal(await readSubtitle(ctx, 7, privateRow), json)
+    await assert.rejects(readSubtitle(ctx, 7, privateRow, true), { status: 422 })
+    assert.equal((await fillFileAttributes(ctx, { ...row })).size, Buffer.byteLength(json))
+    ctx.body = { ...row, filename: key }
+    await assert.rejects(routes['v1/file/create'](ctx), { status: 403 })
+  }
 })
 
 test('local storage disables STS, cloud requests are scoped by bucket and subtitle owner', async () => {

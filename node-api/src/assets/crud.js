@@ -13,6 +13,7 @@ import { deleteUnusedLockedFiles, removeUnusedResourceFiles } from './resource-f
 import { initialize } from './initialization.js'
 import { placementErrors } from '../scenes/dependencies.js'
 import { storagePath } from './storage.js'
+import { storageAddress } from './storage-address.js'
 import { fileRules, validateFields } from './validation.js'
 
 const models = {
@@ -113,8 +114,9 @@ async function listing(ctx, model) {
 }
 
 async function fileAccess(ctx, row, create) {
-  const path = URL.parse(row.url, 'http://local.invalid')?.pathname ?? ''
-  const subtitle = /^\/(?:storage\/(?:raw|store)\/)?subtitles\//.test(path)
+  const local = storageAddress(ctx.env, row.url)
+  const subtitle = local.path.startsWith('/subtitles/') ||
+    (['raw', 'store'].includes(local.bucket) && local.key.startsWith('subtitles/'))
   if (String(row.key).startsWith('subtitles/') || (subtitle && !create)) ctx.error(403, '字幕文件由字幕资源接口维护。')
   if (subtitle) await requireManagement(ctx)
   if (!create && +row.user_id !== +ctx.user.id) ctx.error(403, 'You are not allowed to access this file')
@@ -194,16 +196,14 @@ async function validate(ctx, model, row, values, previous) {
 
 // Avoid fetching client-controlled external URLs to infer file metadata.
 export async function fillFileAttributes(ctx, values) {
-  const path = URL.parse(values.url, 'http://local.invalid')?.pathname ?? ''
-  const local = /^\/storage\/(store|derived)\/(.+)$/.exec(path)
-  if (values.size == null && local) {
-    let key
-    try { key = decodeURIComponent(local[2]) } catch { ctx.error(400, '非法文件路径') }
-    const filePath = await storagePath(ctx, local[1], key)
+  const local = storageAddress(ctx.env, values.url)
+  if (values.size == null && ['store', 'derived'].includes(local.bucket) && local.key) {
+    if (local.malformed) ctx.error(400, '非法文件路径')
+    const filePath = await storagePath(ctx, local.bucket, local.key)
     const info = await stat(filePath, { throwIfNoEntry: false })
     if (info?.isFile()) values.size = info.size
   }
-  values.type ??= mime.lookup(values.filename || path) || 'application/octet-stream'
+  values.type ??= mime.lookup(values.filename || local.url?.pathname || '') || 'application/octet-stream'
   values.md5 ??= ''
   return values
 }

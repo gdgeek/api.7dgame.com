@@ -75,6 +75,23 @@ test('subtitle lookup inspects the current snapshot only', async () => {
   assert.equal(headers.Location, 'http://localhost/storage/store/subtitles/7/' + md5 + '.json')
 })
 
+test('subtitle snapshots use the current public base for both legacy and configured storage URLs', async () => {
+  const path = '/store/subtitles/7/' + md5 + '.json'
+  for (const [base, registered] of [
+    ['/api/storage', '/api/storage'], ['/storage/store', '/storage'],
+    ['/storage/store', '/storage/store'], ['https://cdn.invalid/media', '/api/storage']
+  ]) {
+    const { ctx } = fixture([{ ...asset, key:md5 + '.json', url:registered + path }])
+    ctx.env.LOCAL_STORAGE_PUBLIC_BASE_URL = base
+    const headers = {}
+    await subtitleRoutes['v1/subtitle/snapshot-file']({
+      ...ctx, params:{ verseId:'1', fileId:'3' }, status:s => assert.equal(s,302), header:(k,v) => { headers[k] = v },
+    })
+    assert.equal(headers.Location, (base.startsWith('/') ? 'http://localhost' : '') + base + path)
+    assert.equal(headers['Cache-Control'], 'private, no-store')
+  }
+})
+
 test('publication batches scripts and files and keeps subtitle URL overrides out of shared images and archives', async () => {
   const { ctx, calls, history } = fixture()
   const result = await publish(ctx, scene, null)
