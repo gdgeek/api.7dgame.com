@@ -259,6 +259,35 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('root','01')")
     const ranked = await users({ db, query: { sort:'roles', order:'desc' } })
     assert.deepEqual(ranked.data.map(row => [row.id, row.roles]), [[2, ['admin']], [1, ['user']]])
+    await t.test('removing an editor or publisher cannot remove another account’s scene or snapshot', async () => {
+      const rollback = new Error('discard contributor fixtures')
+      await assert.rejects(db.transaction(async tx => {
+        await tx.query("INSERT INTO user(id,username) VALUES(30,'collaborator')")
+        await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES('30','user')")
+        await tx.query("INSERT INTO verse(id,author_id,updater_id,name) VALUES(30,1,30,'shared'),(31,30,30,'mine')")
+        const ctx = { db:tx, env:{}, user:{ id:2, roles:['admin'] }, body:{ id:30 }, params:{ id:'30' }, error }
+        const person = 'v1/person/delete'
+        const blocked = async () => {
+          let status
+          const reply = await remove({ ...ctx, status:value => { status = value } })
+          assert.equal(status, 409)
+          assert.equal(reply.code, 4091)
+          await assert.rejects(userRoutes[person]({ ...ctx, route:person }), { status:409, message:reply.message })
+          assert.ok(await tx.one("SELECT 1 FROM auth_assignment WHERE user_id='30'"))
+        }
+        await blocked()
+        await tx.query('UPDATE verse SET updater_id=1 WHERE id=30')
+        await tx.query('INSERT INTO snapshot(id,verse_id,created_by) VALUES(30,30,30)')
+        await blocked()
+        assert.ok(await tx.one('SELECT id FROM snapshot WHERE id=30'))
+        await tx.query('UPDATE snapshot SET created_by=1 WHERE id=30')
+        assert.deepEqual(await userRoutes[person]({ ...ctx, route:person }), { success:true })
+        assert.equal(await tx.one('SELECT id FROM verse WHERE id=31'), null)
+        assert.ok(await tx.one('SELECT id FROM verse WHERE id=30'))
+        throw rollback
+      }), error => error === rollback)
+    })
+
     await t.test('account deletion planning reports other owners and school relationships without writing', async () => {
       const rollback = new Error('discard dependency plan')
       await assert.rejects(db.transaction(async tx => {

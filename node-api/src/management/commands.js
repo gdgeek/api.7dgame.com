@@ -1,5 +1,6 @@
 import { accountSaveOptions, initializeAccount } from '../identity/account-initialization.js'
 import { deleteLockedAccount } from '../identity/account-deletion.js'
+import { contributorConflict } from '../identity/contributor-policy.js'
 import { AccountConflict, findUsername, writeAccountRow } from '../identity/account-conflict.js'
 import { replaceAccountRoles } from '../identity/role-assignment.js'
 import { nicknameValidator, validNickname } from '../identity/nickname.js'
@@ -180,7 +181,7 @@ export async function remove(ctx) {
   return ctx.db.transaction(async db => {
     const target = await db.one('SELECT id FROM user WHERE id=? FOR UPDATE', [id])
     if (!target) return missing(ctx)
-    await deleteLockedAccount(db, target.id)
+    if (!await deleteLockedAccount(db, target.id)) return fail(ctx, 409, contributorConflict.code, contributorConflict.message)
     return { code: 0, message: '删除成功' }
   }, accountSaveOptions)
 }

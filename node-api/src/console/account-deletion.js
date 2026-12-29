@@ -1,9 +1,9 @@
 import { fileReferences } from '../assets/file-references.js'
+import { authoredTables } from '../identity/contributor-policy.js'
 import { referenceRules, requireReference } from './reference-rules.js'
 
-const authored = ['resource', 'verse', 'meta', 'phototype']
 const owners = {
-  ...Object.fromEntries(authored.map(name => [name, 'author_id'])),
+  ...Object.fromEntries(authoredTables.map(name => [name, 'author_id'])),
   user_info: 'user_id', group: 'user_id', space: 'user_id',
 }
 
@@ -45,7 +45,7 @@ export async function accountDeletionPlan(db, id) {
       add(table, column, 'file', '`' + table + '` c JOIN file f ON f.id=c.' + column,
         'f.user_id=?' + (owner ? ' AND c.' + owner + '<>?' : ''), owner ? [id, id] : [id])
     }
-    for (const table of authored) {
+    for (const table of authoredTables) {
       add(table, 'updater_id', 'user', table, 'updater_id=? AND author_id<>?', [id, id])
     }
     add('snapshot', 'created_by', 'user', 'snapshot s JOIN verse v ON v.id=s.verse_id',
