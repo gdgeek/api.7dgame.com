@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { connect } from '../src/database.js'
 import { can } from '../src/identity/rbac.js'
+import { users } from '../src/management/queries.js'
 import { runConsole } from '../src/console/index.js'
 import { databasePlan } from '../src/console/schema.js'
 
@@ -118,6 +119,10 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     assert.equal(JSON.parse(await run('db/status')).status,'pending')
     assert.equal(JSON.parse(await run('db/upgrade',confirm)).installed,1)
     assert.equal((await db.one('SELECT COUNT(*) n FROM user')).n,2)
+    // A grant on the legacy text key '01' must not rank account 1 as root.
+    await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('root','01')")
+    const ranked = await users({ db, query: { sort:'roles', order:'desc' } })
+    assert.deepEqual(ranked.data.map(row => [row.id, row.roles]), [[2, ['admin']], [1, ['user']]])
     await db.query('ALTER TABLE user DROP INDEX username')
     await assert.rejects(run('db/verify'),/unique key user.username/)
     await db.query('ALTER TABLE user ADD UNIQUE INDEX username (username)')

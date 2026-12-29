@@ -25,6 +25,8 @@ test('all managed user sorts produce a stable ID order across pages', async () =
       const { sql, values } = calls[1]
       if (sort === 'roles') {
         assert.ok(sql.includes('MAX(CASE a.item_name'))
+        assert.match(sql, /JOIN auth_item .*type\s*=\s*1/)
+        assert.match(sql, /a\.user_id\s*=\s*CAST\(u\.id AS CHAR CHARACTER SET ascii\)/)
         assert.ok(sql.endsWith(' ' + direction + ', u.id ' + direction + ' LIMIT ? OFFSET ?'))
       } else {
         const field = ['unknown', 'id'].includes(sort) ? 'u.id' : 'u.' + sort + ' ' + direction + ', u.id'
