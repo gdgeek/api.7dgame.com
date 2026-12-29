@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, writeFile, readFile, rm, symlink } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, readFile, readdir, rm, symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import AdmZip from 'adm-zip'
@@ -201,7 +201,7 @@ test('rejected upload attempts preserve the acknowledged prefix and the publishe
   const ctx = context()
   ctx.env.LOCAL_STORAGE_ROOT = root
   const md5 = createHash('md5').update('abcdefghijkl').digest('hex')
-  const part = join(root, 'temp/.parts/7', md5 + '.part')
+  const parts = join(root, 'temp/.parts/7')
   const path = join(root, 'incoming')
   ctx.files = { file: { path } }
   const send = async (chunk, skip, progress) => {
@@ -210,6 +210,8 @@ test('rejected upload attempts preserve the acknowledged prefix and the publishe
     return routes['v1/upload/file'](ctx)
   }
   assert.equal((await send('abcd', 0, 4)).uploadedSize, 4)
+  const [name] = await readdir(parts)
+  const part = join(parts, name)
   for (const [chunk, skip, progress] of [
     ['efg', 1, 8], ['efghi', 1, 8], ['', 1, 4], ['efgh', 1, 3], ['bad', 0, 4], ['baddefghijkl', 0, 12]
   ]) {
@@ -225,6 +227,31 @@ test('rejected upload attempts preserve the acknowledged prefix and the publishe
   assert.equal((await send('ijkl', 2, 12)).over, true)
   assert.equal(await readFile(target, 'utf8'), 'abcdefghijkl')
   await assert.rejects(readFile(part), { code: 'ENOENT' })
+})
+
+test('upload progress is isolated by bucket and key even for identical content from one account', async t => {
+  const root = await scratch(t)
+  const ctx = context()
+  ctx.env.LOCAL_STORAGE_ROOT = root
+  const md5 = createHash('md5').update('abcdef').digest('hex')
+  const targets = [
+    ['store', 'a', 'clip.txt'], ['store', 'b', 'clip.txt'],
+    ['raw', 'a', 'clip.txt'], ['store', 'a', 'other.txt']
+  ]
+  const send = async ([bucket, directory, filename], skip) => {
+    const path = join(root, 'incoming-' + skip)
+    const body = { bucket, directory, filename, md5, size: 6, block_size: 3, skip, upload_size: (skip + 1) * 3 }
+    return routes['v1/upload/file']({ ...ctx, body, files: { file: { path } } })
+  }
+  await writeFile(join(root, 'incoming-0'), 'abc')
+  await writeFile(join(root, 'incoming-1'), 'def')
+  await send(targets[0], 0)
+  await assert.rejects(send(targets[1], 1), { status: 400 })
+  await Promise.all(targets.slice(1).map(target => send(target, 0)))
+  const finished = await Promise.all(targets.map(target => send(target, 1)))
+  assert.ok(finished.every(result => result.over))
+  for (const target of targets) assert.equal(await readFile(join(root, ...target), 'utf8'), 'abcdef')
+  assert.deepEqual(await readdir(join(root, 'temp/.parts/7')), [])
 })
 
 test('upload HEAD matches the object path across full keys and older filename registrations', async t => {

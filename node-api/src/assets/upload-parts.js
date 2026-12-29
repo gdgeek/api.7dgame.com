@@ -6,6 +6,20 @@ import { error } from '../http.js'
 
 const pending = new Map()
 
+export function uploadPartName(md5, bucket, key) {
+  // Bound the filename even when the destination has long or nested names.
+  const target = createHash('sha256').update(bucket + '/' + key.replace(/\/+/g, '/')).digest('hex')
+  return md5 + '.' + target + '.part'
+}
+
+async function existing(path) {
+  try { return await lstat(path) }
+  catch (err) {
+    if (err.code !== 'ENOENT') throw err
+    return null
+  }
+}
+
 async function digest(path) {
   const hash = createHash('md5')
   for await (const chunk of createReadStream(path)) hash.update(chunk)
@@ -23,23 +37,27 @@ async function copyChunk(handle, source, offset) {
 // A failed restart must not truncate a previous upload. Stage it separately.
 // For a continuation only the suffix changes, so rollback never copies the
 // acknowledged prefix, even for a large file.
-async function writePart({ part, source, offset, uploaded, size, md5, destination }) {
-  const before = await lstat(part).catch(err => {
-    if (err.code !== 'ENOENT') throw err
-    return null
-  })
+async function writePart({ part, legacy, source, offset, uploaded, size, md5, destination }) {
+  let path = part
+  let before = await existing(part)
+  // A pre-upgrade prefix has no destination information. Only attempt to
+  // resume it if this destination has no progress, never on a new upload.
+  if (offset && !before && legacy) {
+    path = legacy
+    before = await existing(legacy)
+  }
   if (offset && (!before?.isFile() || before.size !== offset)) error(400, '上传分片偏移不匹配')
   const complete = uploaded === size
   const invalidLength = () => error(400, complete ? '文件 MD5 校验失败' : '上传分片偏移不匹配')
   if (uploaded <= offset || (source.size != null && source.size !== uploaded - offset)) invalidLength()
-  const path = offset ? part : part + '.' + randomUUID()
+  if (!offset) path = part + '.' + randomUUID()
   const handle = await open(path, offset ? 'r+' : 'wx', 0o600)
   let target
   try {
     await copyChunk(handle, source.path, offset)
     if ((await lstat(path)).size !== uploaded) invalidLength()
     if (!complete) {
-      if (!offset) await rename(path, part)
+      if (path !== part) await rename(path, part)
       return null
     }
     if (await digest(path) !== md5) error(400, '文件 MD5 校验失败')
@@ -55,9 +73,10 @@ async function writePart({ part, source, offset, uploaded, size, md5, destinatio
 }
 
 export async function storeUploadPart(options) {
-  const { part } = options
-  const task = (pending.get(part) ?? Promise.resolve()).catch(() => {}).then(() => writePart(options))
-  pending.set(part, task)
+  // Serialize claims to an older prefix as well as writes to the new path.
+  const lock = options.legacy ?? options.part
+  const task = (pending.get(lock) ?? Promise.resolve()).catch(() => {}).then(() => writePart(options))
+  pending.set(lock, task)
   try { return await task }
-  finally { if (pending.get(part) === task) pending.delete(part) }
+  finally { if (pending.get(lock) === task) pending.delete(lock) }
 }

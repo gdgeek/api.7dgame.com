@@ -5,7 +5,7 @@ import mime from 'mime-types'
 import { requireManagement } from './access.js'
 import { isStorageBucket, storageBase } from './storage-address.js'
 import { registeredUpload } from './upload-registration.js'
-import { storeUploadPart } from './upload-parts.js'
+import { storeUploadPart, uploadPartName } from './upload-parts.js'
 import readings from './transliteration.json' with { type: 'json' }
 
 // Yii uses ICU Any-Latin; Latin-ASCII for the legacy filename parameter.
@@ -184,11 +184,11 @@ async function uploadFile(ctx) {
   // UploadController throws a base exception for an absent file.
   if (!upload) ctx.error(500, '服务器内部错误。')
   if (skip < 0) ctx.error(400, '上传分片偏移不匹配')
-  // Keep partial data out of the public tree. Two owners uploading the same
-  // content must not truncate one another's partial file.
-  const part = await storagePath(ctx, 'temp', '.parts/' + ctx.user.id + '/' + md5 + '.part', true)
+  const partials = '.parts/' + ctx.user.id + '/'
+  const part = await storagePath(ctx, 'temp', partials + uploadPartName(md5, bucket, key), true)
+  const legacy = join(dirname(part), md5 + '.part')
   const target = await storeUploadPart({
-    part, source: upload, offset: skip * block, uploaded, size, md5,
+    part, legacy, source: upload, offset: skip * block, uploaded, size, md5,
     destination: () => storagePath(ctx, bucket, key, true)
   })
   const result = target
