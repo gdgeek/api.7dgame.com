@@ -1,3 +1,4 @@
+import { localization } from './localization.js'
 import { list } from './listing.js'
 import { changeProperty, changeTag, properties, spaceBinding } from './bindings.js'
 import { create, createOperation, operation, remove, write } from './writes.js'
@@ -43,4 +44,7 @@ for (const action of ['view', 'create', 'delete', 'update']) {
 }
 for (const action of ['index', 'view', 'create', 'claim', 'checkpoint']) {
   routes['v1/authoring-task/' + action] = ctx => task(ctx, action)
+}
+for (const action of ['bindings', 'create-bindings', 'delete-binding']) {
+  routes['v1/plugin-ar-slam-localization/' + action] = ctx => localization(ctx, action)
 }

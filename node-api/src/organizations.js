@@ -1,13 +1,19 @@
 import { now, isId } from './identity/common.js'
 import { managementRoutes } from './management/dispatch.js'
 import { fail } from './management/contract.js'
-import { editable } from './scenes/models.js'
 
 const ok = data => ({ code: 0, message: 'ok', data })
 const parse = value => [...new Set((Array.isArray(value) ? value : String(value ?? '').split(','))
   .map(item => String(item).toLowerCase().trim()).filter(Boolean))]
 
 const invalid = (ctx, errors) => fail(ctx, 422, 4220, '参数校验失败', { errors })
+
+// Local clients can send padded decimal strings. Arrays and booleans must
+// never turn into an account or organization ID through numeric coercion.
+function localId(value) {
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) value = Number(value)
+  return isId(value) ? Number(value) : 0
+}
 
 async function list({ db, query }) {
   const names = parse(query.names)
@@ -18,18 +24,25 @@ async function list({ db, query }) {
 async function membership(ctx, bind) {
   const { body, db } = ctx
   if ([body.user_id, body.organization_id].some(v => v == null || v === '')) return fail(ctx, 400,4000,'缺少必要参数: user_id, organization_id')
-  const uid = Number(body.user_id), org = Number(body.organization_id)
-  if (bind) {
+  const uid = localId(body.user_id), org = localId(body.organization_id)
+  const write = async tx => {
     const errors = {}
-    if (!isId(uid) || !await db.one('SELECT id FROM user WHERE id=?',[uid])) errors.user_id = ['User Id是无效的。']
-    if (!isId(org) || !await db.one('SELECT id FROM organization WHERE id=?',[org])) errors.organization_id = ['Organization Id是无效的。']
+    if (!uid || (bind && !await tx.one('SELECT id FROM user WHERE id=? FOR UPDATE', [uid]))) {
+      errors.user_id = ['User Id是无效的。']
+    }
+    if (!org || (bind && !await tx.one('SELECT id FROM organization WHERE id=? LOCK IN SHARE MODE', [org]))) {
+      errors.organization_id = ['Organization Id是无效的。']
+    }
     if (Object.keys(errors).length) return invalid(ctx, errors)
-    await db.query('INSERT INTO user_organization (user_id,organization_id) VALUES (?,?) ON DUPLICATE KEY UPDATE user_id=user_id',[uid,org])
-  } else {
-    if (!isId(uid) || !isId(org)) return invalid(ctx, { user_id:['User Id是无效的。'] })
-    await db.query('DELETE FROM user_organization WHERE user_id=? AND organization_id=?',[uid,org])
+    if (bind) {
+      await tx.query('INSERT INTO user_organization (user_id,organization_id) VALUES (?,?) ON DUPLICATE KEY UPDATE user_id=user_id',[uid,org])
+    } else {
+      await tx.query('DELETE FROM user_organization WHERE user_id=? AND organization_id=?',[uid,org])
+    }
+    return ok({ user_id: uid, organization_id: org })
   }
-  return ok({ user_id: uid, organization_id: org })
+  // A missing link can always be unbound. Only binding needs both parents.
+  return bind ? db.transaction(write) : write(db)
 }
 
 async function save(ctx, creating) {
@@ -54,46 +67,15 @@ async function save(ctx, creating) {
       return invalid(ctx, { name:occupied })
     }
   }
-  if (body.id == null || body.id === '') return fail(ctx, 400,4000,'缺少必要参数: id')
-  const row = await db.one('SELECT id,title,name FROM organization WHERE id=?',[body.id])
-  if (!row) return fail(ctx, 404,4004,'组织不存在')
-  if (Object.keys(errors).length) return invalid(ctx, errors)
-  await db.query('UPDATE organization SET title=?,updated_at=? WHERE id=?',[title,now(),row.id])
-  return ok({ ...row, title })
-}
-
-async function bindings(ctx, action) {
-  const {db, params, body, query, user} = ctx
-  const ids = parse(action === 'bindings' ? query.verseIds : body.verseIds).filter(isId).map(Number)
-  if (action === 'bindings') {
-    if (!ids.length) return []
-    return db.query('SELECT vs.verse_id verseId,s.id spaceId,s.name spaceName FROM verse_space vs JOIN space s ON s.id=vs.space_id WHERE vs.verse_id IN (?) AND s.user_id=?',[ids,user.id])
-  }
+  if (!['number','string'].includes(typeof body.id) || body.id === '') return fail(ctx, 400,4000,'缺少必要参数: id')
+  const id = localId(body.id)
+  if (!id) return fail(ctx, 404,4004,'组织不存在')
   return db.transaction(async tx => {
-    if (action === 'delete-binding') {
-      const verseId = +params.verseId
-      if (!verseId) ctx.error(400,'verseId is required.')
-      const link = await tx.one('SELECT vs.id,s.user_id FROM verse_space vs JOIN space s ON s.id=vs.space_id WHERE vs.verse_id=? FOR UPDATE',[verseId])
-      if (link && +link.user_id !== +user.id) ctx.error(403,'You do not have permission to unbind this verse.')
-      if (link) await tx.query('DELETE FROM verse_space WHERE id=?',[link.id])
-      return ok({ verseId })
-    }
-    if (!isId(body.spaceId) || !ids.length) ctx.error(400,'spaceId and verseIds are required.')
-    const spaceId = +body.spaceId
-    if (!await tx.one('SELECT id FROM space WHERE id=? AND user_id=? FOR UPDATE',[spaceId,user.id])) ctx.error(403,'You do not have permission to bind this space.')
-    const rows = await tx.query('SELECT id,author_id FROM verse WHERE id IN (?) ORDER BY id FOR UPDATE',[ids])
-    if (rows.length !== ids.length) ctx.error(400,'Verse not found.')
-    const pending = []
-    for (const row of rows) {
-      if (!await editable({...ctx,db:tx},'verse',row)) ctx.error(403,'You do not have permission to bind this verse.')
-      const existing = await tx.one('SELECT space_id FROM verse_space WHERE verse_id=? FOR UPDATE',[row.id])
-      if (existing && +existing.space_id !== spaceId) ctx.error(409,'Verse is already bound to another space.')
-      if (!existing) pending.push(row.id)
-    }
-    for (const id of pending) {
-      await tx.query('INSERT INTO verse_space (verse_id,space_id,created_at) VALUES (?,?,UTC_TIMESTAMP())',[id,spaceId])
-    }
-    return ok({ spaceId, verseIds: ids })
+    const row = await tx.one('SELECT id,title,name FROM organization WHERE id=? FOR UPDATE', [id])
+    if (!row) return fail(ctx, 404,4004,'组织不存在')
+    if (Object.keys(errors).length) return invalid(ctx, errors)
+    await tx.query('UPDATE organization SET title=?,updated_at=? WHERE id=?',[title,now(),row.id])
+    return ok({ ...row, title })
   })
 }
 
@@ -104,4 +86,3 @@ export const routes = managementRoutes({
   'v1/organization/bind-user': ctx => membership(ctx, true),
   'v1/organization/unbind-user': ctx => membership(ctx, false),
 })
-for (const action of ['bindings','create-bindings','delete-binding']) routes['v1/plugin-ar-slam-localization/' + action] = ctx => bindings(ctx,action)
