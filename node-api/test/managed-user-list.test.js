@@ -44,3 +44,51 @@ test('empty and out-of-range user pages preserve totals without sending invalid 
     assert.deepEqual(result, { data:[], pagination:{ page:Number(page), pageSize:100, total, totalPages:Math.ceil(total / 100) } })
   }
 })
+
+test('a user page loads only public fields, roles and memberships in four queries', async () => {
+  for (const count of [1, 20, 100]) {
+    const ids = Array.from({ length:count }, (_, i) => count - i)
+    const calls = []
+    const db = {
+      async one(sql) { calls.push(sql); return { n:count } },
+      async query(sql, values) {
+        calls.push(sql)
+        if (sql.includes('FROM user u')) {
+          assert.doesNotMatch(sql, /u\.\*|password_hash|access_token/)
+          return ids.map(id => ({
+            id, username:'name' + id, nickname:null, email:null, status:10, created_at:100, updated_at:200,
+          }))
+        }
+        if (sql.includes('FROM auth_assignment')) {
+          assert.deepEqual(values, [ids.map(String)])
+          assert.match(sql, /i\.type\s*=\s*1/)
+          return [{ user_id:'1 ', item_name:'manager' }, { user_id:'1', item_name:'user' }]
+        }
+        assert.match(sql, /ORDER BY u\.user_id,\s*o\.title,\s*o\.id/)
+        assert.deepEqual(values, [ids])
+        return [{ user_id:count, id:2, name:'one', title:'A' }, { user_id:count, id:1, name:'two', title:'B' }]
+      },
+    }
+    const { data } = await users({ db, query:{ pageSize:count } })
+    assert.equal(calls.length, 4)
+    assert.deepEqual(data.map(row => row.id), ids)
+    assert.deepEqual(data[0].organizations, [{ id:2, name:'one', title:'A' }, { id:1, name:'two', title:'B' }])
+    assert.deepEqual(data.at(-1).roles, ['manager', 'user'])
+    assert.equal(data.at(-1).nickname, 'name1')
+    if (count > 1) {
+      assert.deepEqual(data.at(-1).organizations, [])
+      assert.deepEqual(data[0].roles, [])
+    }
+  }
+})
+
+test('no related reads when users disappear after the count, and no partial response on failure', async () => {
+  const ctx = { db:{ one:async () => ({ n:1 }), query:async () => [] }, query:{} }
+  assert.deepEqual(await users(ctx), { data:[], pagination:{ page:1, pageSize:20, total:1, totalPages:1 } })
+  ctx.db.query = async sql => {
+    if (sql.includes('FROM user u')) return [{ id:7, username:'one' }]
+    if (sql.includes('FROM auth_assignment')) return []
+    throw new Error('membership unavailable')
+  }
+  await assert.rejects(users(ctx), /membership unavailable/)
+})
