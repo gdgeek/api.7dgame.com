@@ -5,6 +5,7 @@ import { fail, stale } from './management/contract.js'
 import { targetRoles } from './identity/role-queries.js'
 import { matchesMemberships } from './management/organization-memberships.js'
 import { targetRestriction } from './management/role-policy.js'
+import { columnTextError } from './mysql-text.js'
 
 const ok = data => ({ code: 0, message: 'ok', data })
 const parse = value => [...new Set((Array.isArray(value) ? value : String(value ?? '').split(','))
@@ -57,16 +58,20 @@ async function membership(ctx, bind) {
   }, { target:uid || undefined })
 }
 
+async function titleErrors(db, title) {
+  const issue = title ? await columnTextError(db, 'organization', 'title', title) : '不能为空。'
+  return issue ? { title: ['Title' + issue] } : {}
+}
+
 async function save(ctx, creating) {
   const { body } = ctx
   const title = typeof body.title === 'string' ? body.title.trim() : ''
   const name = typeof body.name === 'string' ? body.name.toLowerCase().trim() : ''
-  const errors = {}
-  if (!title || [...title].length > 255) errors.title = [title ? 'Title只能包含至多255个字符。' : 'Title不能为空。']
   if (creating) {
-    if ([...name].length > 64) errors.name = ['Name只能包含至多64个字符。']
-    else if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) errors.name = [name ? 'Name是无效的。' : 'Name不能为空。']
     return actorWrite(ctx, ctx.route, async ({ db }) => {
+      const errors = await titleErrors(db, title)
+      if ([...name].length > 64) errors.name = ['Name只能包含至多64个字符。']
+      else if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) errors.name = [name ? 'Name是无效的。' : 'Name不能为空。']
       // Avoid reserving an ID for a known duplicate. The unique index
       // still decides when competing transactions submit the same name.
       const occupied = ['Name的值"' + name + '"已经被占用了。']
@@ -87,6 +92,7 @@ async function save(ctx, creating) {
   return actorWrite(ctx, ctx.route, async ({ db:tx }) => {
     const row = await tx.one('SELECT id,title,name FROM organization WHERE id=? FOR UPDATE', [id])
     if (!row) return fail(ctx, 404,4004,'组织不存在')
+    const errors = await titleErrors(tx, title)
     if (Object.keys(errors).length) return invalid(ctx, errors)
     await tx.query('UPDATE organization SET title=?,updated_at=? WHERE id=?',[title,now(),row.id])
     return ok({ ...row, title })

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { routes } from '../src/organizations.js'
 
-function fixture({ user = true, organization = true, role = 'user', memberships = [], actor = 'admin', withdrawn } = {}) {
+function fixture({ user = true, organization = true, role = 'user', memberships = [], actor = 'admin', withdrawn, charset = 'utf8mb4' } = {}) {
   const trace = []
   const checks = []
   const db = {
@@ -11,6 +11,10 @@ function fixture({ user = true, organization = true, role = 'user', memberships 
       const response = await work({
         async one(sql, params) {
           trace.push(sql)
+          if (sql.includes('information_schema.COLUMNS')) {
+            assert.deepEqual(params, ['organization', 'title'])
+            return { charset, capacity: 255 }
+          }
           if (sql.includes('WHERE name=')) return null
           return organization ? { id:+params[0], title:'Before', name:'group' } : null
         },
@@ -75,6 +79,24 @@ test('membership uses the current actor rank even if their grants still apply', 
     assert.equal(result.status, 403)
     assert.ok(!trace.some(sql => sql.includes('user_organization')))
   }
+})
+
+test('organization writers validate title storage on the locked connection', async () => {
+  for (const action of ['create', 'update']) {
+    const body = { id:3, name:'new', title:'校园𠮷' }
+    const legacy = fixture({ charset:'utf8mb3' })
+    const rejected = await legacy.run(action, body)
+    assert.deepEqual(rejected, { status:422, code:4220, message:'参数校验失败',
+      errors:{ title:['Title包含当前数据库不支持的字符。'] } })
+    assert.ok(!legacy.trace.some(sql => /^(INSERT|UPDATE)/.test(sql)))
+    const normal = fixture()
+    assert.equal((await normal.run(action, body)).data.title, body.title)
+    const broken = await normal.run(action, { ...body, title:'课程\ud800' })
+    assert.deepEqual(broken.errors, { title:['Title必须是一条字符串。'] })
+  }
+  const missing = fixture({ organization:false, charset:'utf8mb3' })
+  assert.equal((await missing.run('update', { id:3, title:'𠮷' })).status, 404)
+  assert.ok(!missing.trace.some(sql => sql.includes('information_schema')))
 })
 
 test('organization updates lock the target before applying the title', async () => {
