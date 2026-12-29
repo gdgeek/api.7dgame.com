@@ -4,6 +4,7 @@ import { phpJson } from './format.js'
 import { principalColumn } from './database.js'
 import { decoded, pick } from './assets/models.js'
 import { groupPage } from './education/group-models.js'
+import { enrollmentWrite, isEnrollment, validateEnrollment } from './education/enrollment.js'
 import { schoolPage } from './education/school-models.js'
 import { serializePage, filterFields } from './scenes/models.js'
 import { create } from './scenes/writes.js'
@@ -124,28 +125,14 @@ async function save(ctx,type,existing,body = ctx.body) {
     else if (field === 'name' && [...value].length > 255) invalid(field,'只能包含至多255个字符。')
   }
   // Yii runs the exist validators after required/integer, in rule order.
-  for (const [field,target] of Object.entries(references)) {
-    const value = fields[field]
-    if (empty(value) || errors.some(e=>e.field===field)) continue
-    if (!await child(db,target,value)) invalid(field,'是无效的。')
-  }
-  if (type === 'edu-student' && !errors.some(e=>e.field==='user_id')) {
-    const uid = fields.user_id ?? existing.user_id
-    await db.one('SELECT id FROM user WHERE id=? FOR UPDATE',[uid])
-    if (await db.one('SELECT id FROM edu_student WHERE user_id=? AND id<>? FOR UPDATE',[uid,existing?.id ?? 0])) {
-      errors.push({field:'user_id',message:'This student is already in a class'})
+  if (isEnrollment(type)) {
+    await validateEnrollment(db, type, fields, existing, errors, invalid)
+  } else {
+    for (const [field,target] of Object.entries(references)) {
+      const value = fields[field]
+      if (empty(value) || errors.some(e=>e.field===field)) continue
+      if (!await child(db,target,value)) invalid(field,'是无效的。')
     }
-  }
-  if (type === 'edu-teacher' && !errors.length) {
-    const classId = fields.class_id ?? existing?.class_id
-    const userId = fields.user_id ?? existing?.user_id
-    // Match EduTeacher's composite unique validator. Older schemas only have
-    // separate indexes, so serialize with the class-specific teacher endpoint.
-    await find(ctx,'edu-class',classId,true)
-    const duplicate = await db.one(
-      'SELECT id FROM edu_teacher WHERE class_id=? AND user_id=? AND id<>? LIMIT 1 FOR UPDATE',
-      [classId,userId,existing?.id ?? 0])
-    if (duplicate) errors.push({field:'user_id',message:'This teacher is already in this class'})
   }
   if (errors.length) { ctx.status(422); return { errors } }
   if (type === 'edu-school' && 'principal_id' in fields && await principalColumn(db) === 'principal') {
@@ -201,7 +188,7 @@ async function crud(ctx,type,action) {
       ctx.header('Location',ctx.host + ctx.path + '/' + result.row.id)
     }
     return model(tx,type,result.row)
-  })
+  }, isEnrollment(type) && action !== 'delete' ? enrollmentWrite : undefined)
 }
 
 async function membership(ctx,action) {
@@ -213,7 +200,7 @@ async function membership(ctx,action) {
     const result = await save(ctx,'edu-student',null,{user_id:user.id,class_id:body.class_id})
     return result.errors ?? model(ctx,'edu-student',result.row)
   }
-  const schoolClass = await find(ctx,'edu-class',params.id,true)
+  const schoolClass = await find(ctx,'edu-class',params.id,action !== 'remove-teacher')
   if (action === 'create-group') {
     const { row, errors } = await save(ctx,'group',null)
     if (errors) return errors
@@ -224,8 +211,10 @@ async function membership(ctx,action) {
   const uid = (action === 'remove-teacher' && +query.user_id > 0) ? query.user_id : +body.user_id > 0 ? body.user_id : user.id
   const link = await db.one('SELECT id FROM edu_teacher WHERE class_id=? AND user_id=?',[schoolClass.id,uid])
   if (action === 'remove-teacher') {
-    if (!link) ctx.error(404,'This teacher is not in this class')
-    await db.query('DELETE FROM edu_teacher WHERE id=?',[link.id])
+    // An update may have moved this record since the lookup.
+    const result = link && await db.query('DELETE FROM edu_teacher WHERE id=? AND class_id=? AND user_id=?',
+      [link.id,schoolClass.id,uid])
+    if (!result?.affectedRows) ctx.error(404,'This teacher is not in this class')
     ctx.status(204)
     return
   }
@@ -281,7 +270,7 @@ async function group(ctx,action) {
   ctx.status(204)
 }
 
-const transaction = handler => ctx => ctx.db.transaction(db => handler({...ctx,db}))
+const transaction = (handler, options) => ctx => ctx.db.transaction(db => handler({...ctx,db}), options)
 export const routes = {}
 for (const type of Object.keys(models)) {
   for (const action of ['index','view','create','update','delete']) routes['v1/' + type + '/' + action] = ctx => crud(ctx,type,action)
@@ -293,6 +282,7 @@ for (const [type, actions] of Object.entries({
 }
 for (const action of ['teacher','remove-teacher','create-group','join']) {
   const path = action === 'join' ? 'edu-student' : 'edu-class'
-  routes['v1/' + path + '/' + action] = transaction(ctx => membership(ctx,action))
+  const options = action === 'join' || action === 'teacher' ? enrollmentWrite : undefined
+  routes['v1/' + path + '/' + action] = transaction(ctx => membership(ctx,action), options)
 }
 for (const action of ['join','leave','get-verses','create-verse','delete-verse']) routes['v1/group/' + action] = transaction(ctx => group(ctx,action))

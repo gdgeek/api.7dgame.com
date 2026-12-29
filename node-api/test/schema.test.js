@@ -11,6 +11,8 @@ import { can } from '../src/identity/rbac.js'
 import { campusRoutes } from '../src/assets/campus.js'
 import { lifecycleRoutes } from '../src/identity/lifecycle.js'
 import { userRoutes } from '../src/identity/users.js'
+import { routes as educationRoutes } from '../src/education.js'
+import { error } from '../src/http.js'
 import { users } from '../src/management/queries.js'
 import { batch, changeRole, create, update } from '../src/management/commands.js'
 import { runConsole } from '../src/console/index.js'
@@ -152,16 +154,16 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         [{ item_name:'fixture_role' }, { item_name:'fixture_role' }])
     })
 
-    async function overlapProfileInserts(work) {
+    async function overlapInserts(prefix, work) {
       const ready = Promise.withResolvers()
       let waiting = 0
-      const timer = setTimeout(() => ready.reject(new Error('Profile writes did not overlap')), 10000)
+      const timer = setTimeout(() => ready.reject(new Error('Writes did not overlap for ' + prefix)), 10000)
       const concurrent = {
         ...db,
         transaction: (work, options) => db.transaction(tx => work({
           ...tx,
           async query(sql, params) {
-            if (sql.startsWith('INSERT INTO user_info')) {
+            if (sql.startsWith(prefix)) {
               if (++waiting === 2) ready.resolve()
               await ready.promise
             }
@@ -176,8 +178,45 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       } finally { clearTimeout(timer) }
     }
 
+    await t.test('different students and teachers can enroll through independent routes concurrently', async () => {
+      await db.query("INSERT INTO edu_class(id,name,created_at,updated_at) VALUES (1,'A',NOW(),NOW()),(2,'B',NOW(),NOW())")
+      for (const [type, alternate] of [['student','edu-student/join'], ['teacher','edu-class/teacher']]) {
+        const created = await overlapInserts('INSERT INTO `edu_' + type + '`', concurrent =>
+          Promise.all([1,2].map(id => {
+            const route = 'v1/' + (id === 1 ? 'edu-' + type + '/create' : alternate)
+            return educationRoutes[route]({
+              route, db:concurrent, user:{ id }, params:{ id }, query:{}, body:{ class_id:id, user_id:id },
+              status:code => assert.equal(code, 201), error, header() {},
+            })
+          })))
+        assert.deepEqual(created.map(row => row.user.username), ['fixture_one','fixture_two'])
+      }
+    })
+
+    await t.test('a stale removal leaves the teacher assignment in its new class', async () => {
+      await db.query("INSERT INTO edu_class(id,name,created_at,updated_at) VALUES (11,'Old',NOW(),NOW()),(12,'New',NOW(),NOW())")
+      const { insertId } = await db.query('INSERT INTO edu_teacher(class_id,user_id) VALUES (11,1)')
+      const concurrent = {
+        transaction:(work, options) => db.transaction(tx => work({
+          ...tx,
+          async query(sql, params) {
+            if (sql.startsWith('DELETE FROM edu_teacher')) {
+              await db.query('UPDATE edu_teacher SET class_id=12 WHERE id=?', [insertId])
+            }
+            return tx.query(sql, params)
+          },
+        }), options),
+      }
+      const route = 'v1/edu-class/remove-teacher'
+      await assert.rejects(educationRoutes[route]({
+        route, db:concurrent, params:{ id:11 }, body:{}, query:{ user_id:1 }, user:{ id:1 }, error, status:assert.fail,
+      }), { status:404 })
+      assert.deepEqual(await db.one('SELECT class_id,user_id FROM edu_teacher WHERE id=?', [insertId]),
+        { class_id:12, user_id:1 })
+    })
+
     await t.test('distinct new accounts can finish their profile checks concurrently', async () => {
-      const responses = await overlapProfileInserts(concurrent =>
+      const responses = await overlapInserts('INSERT INTO user_info', concurrent =>
         Promise.all(['parallel_a', 'parallel_b'].map(username => create({
           db:concurrent, status:assert.fail,
           body:{ username, password:'FixtureOnly!-' + randomBytes(12).toString('hex') + '7' },
@@ -188,7 +227,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     await t.test('unrelated legacy accounts can save missing profiles through different routes concurrently', async () => {
       const email = 'unverified@example.invalid'
       await db.query("INSERT INTO user (id,username,email) VALUES (6,'profile_a',NULL),(7,'profile_b',?)", [email])
-      const results = await overlapProfileInserts(concurrent => {
+      const results = await overlapInserts('INSERT INTO user_info', concurrent => {
         const request = { db:concurrent, env:{}, req:{ headers:{} }, error:assert.fail }
         return Promise.all([
           userRoutes['v1/person/update']({
