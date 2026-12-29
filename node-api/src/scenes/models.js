@@ -1,4 +1,5 @@
 import { metaResources, verseMetaLinks } from './meta-relations.js'
+import { spacesByVerse } from './space-relations.js'
 import { definedRolesByUser } from '../identity/role-queries.js'
 import { resourceCounts, moduleCounts } from './dependencies.js'
 import { decoded, revision } from './canonical.js'
@@ -92,10 +93,10 @@ function nested(query, name) {
 
 // List pages can include up to 100 scenes. Prefetch only the requested relations,
 // with a per-page lifetime so another user's permission decisions cannot leak.
-export async function serializePage(ctx, type, rows) {
+export async function serializePage(ctx, type, rows, { query = ctx.query, detail = false } = {}) {
   if (!rows.length) return []
   const cache = {}
-  const { db, query } = ctx
+  const { db } = ctx
   const ids = rows.map(row => row.id)
   const authorIds = [...new Set(rows.map(row => row.author_id))]
   const fields = selectedFields(query)
@@ -114,6 +115,7 @@ export async function serializePage(ctx, type, rows) {
   if (type === 'verse') {
     cache.editable = await editableVerseIds(ctx, rows, { groups:includes('editable') || includes('viewable') })
     if (extra.includes('tags') || extra.includes('verseTags')) cache.tagRelations = await tagRelations(db, ids, extra)
+    if (extra.includes('space')) cache.spaces = await spacesByVerse(ctx, ids, nested(query, 'space'))
     cache.public = new Set()
     if (extra.includes('public') || (includes('viewable') && cache.editable.size < rows.length)) {
       const visible = await db.query(`SELECT id FROM verse WHERE id IN (?) AND ${publicScene}`, [ids])
@@ -134,10 +136,9 @@ export async function serializePage(ctx, type, rows) {
   if (extra.includes('author')) {
     const authors = await db.query('SELECT id,nickname,username FROM user WHERE id IN (?)', [authorIds])
     const roles = await definedRolesByUser(db, authors.map(row => row.id))
-    // Prefabs historically used the detail projection (nickname first).
-    const prefab = type === 'meta' && rows[0].prefab
+    // Prefabs and nested scenes use the detail projection (nickname first).
     cache.authors = new Map(authors.map(({ id, username, nickname }) => {
-      const names = prefab ? { nickname, username } : { username, nickname }
+      const names = detail ? { nickname, username } : { username, nickname }
       return [id, { ...names, roles: roles.get(String(id)) }]
     }))
   }
@@ -208,8 +209,11 @@ export async function serialize(ctx, type, row, query = ctx.query, cache = {}) {
     result.verseMetas = links.map(link => filterFields(link, fields))
   }
   if (verse && extra.includes('space')) {
-    const s = await db.one('SELECT s.* FROM space s JOIN verse_space v ON s.id=v.space_id WHERE v.verse_id=?', [id])
-    result.space = s ? await space(ctx, s, nested(query, 'space')) : null
+    if (cache.spaces) result.space = cache.spaces.get(id) ?? null
+    else {
+      const s = await db.one('SELECT s.* FROM space s JOIN verse_space v ON s.id=v.space_id WHERE v.verse_id=?', [id])
+      result.space = s ? await space(ctx, s, nested(query, 'space')) : null
+    }
   }
   if (verse && extra.includes('metas')) {
     const metas = await db.query('SELECT * FROM meta WHERE id IN (SELECT meta_id FROM verse_meta WHERE verse_id=?)', [id])

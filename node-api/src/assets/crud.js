@@ -4,6 +4,7 @@ import mime from 'mime-types'
 import { containsPattern } from '../sql-pattern.js'
 import { throttle } from '../identity/common.js'
 import { serialize, serializePage, syncMetaResources } from '../scenes/models.js'
+import { spacePage } from '../scenes/space-relations.js'
 import { decoded as decodePhp } from '../scenes/canonical.js'
 import { requireManagement, subtitlesEnabled } from './access.js'
 import { compactData, decoded, file, phototype, pick, resource, space, withSubtitleAvailability } from './models.js'
@@ -103,7 +104,8 @@ async function listing(ctx, model) {
   const { limit, offset } = ctx.paginate(Number(total))
   const rows = await ctx.db.query('SELECT *' + from + ' ORDER BY ' + pageOrder(model, ctx.query.sort) +
     ' LIMIT ? OFFSET ?', [...args, limit, offset])
-  if (table === 'meta') return serializePage(ctx, table, rows)
+  if (table === 'meta') return serializePage(ctx, table, rows, { detail:true })
+  if (table === 'space') return spacePage(ctx, rows)
   if (table === 'resource') await withSubtitleAvailability(ctx, rows)
   const relations = await pageRelations(ctx.db, table, rows, ctx.query)
   return Promise.all(rows.map(row => render(ctx, row, ctx.query, relations)))

@@ -142,9 +142,12 @@ export async function space(ctx, row, query = {}, relations) {
   }
   if (f.expand('user')) out.user = await author(ctx, row.user_id, f.child('user'), relations)
   if (f.expand('verses')) {
-    const { serialize } = await import('../scenes/models.js')
-    const rows = await ctx.db.query('SELECT v.* FROM verse v JOIN verse_space s ON s.verse_id=v.id WHERE s.space_id=?', [row.id])
-    out.verses = await Promise.all(rows.map(v => serialize(ctx, 'verse', v, f.child('verses'))))
+    let verses = relations?.verses
+    if (!verses) {
+      const { versesBySpace } = await import('../scenes/space-relations.js')
+      verses = await versesBySpace(ctx, [row.id], f.child('verses'))
+    }
+    out.verses = verses.get(row.id)
   }
   return f.select(out)
 }

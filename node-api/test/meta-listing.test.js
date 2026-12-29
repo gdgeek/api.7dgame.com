@@ -97,7 +97,7 @@ test('a single prefab reuses the detail join and preserves the original author p
     }
   }
   const query = { fields: 'id,resources.id', expand: 'author' }
-  const [row] = await serializePage({ db, query }, 'meta', [{ id: 5, author_id: 7, prefab: 1 }])
+  const [row] = await serializePage({ db, query }, 'meta', [{ id: 5, author_id: 7, prefab: 1 }], { detail:true })
   assert.deepEqual(row.resources, [{ id: 14 }, { id: 11 }, { id: 14 }])
   assert.deepEqual(Object.keys(row.author), ['nickname', 'username', 'roles'])
   assert.equal(calls.length, 3)
