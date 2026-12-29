@@ -33,7 +33,7 @@ function paths(value) {
   return Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\s*,\s*/).filter(Boolean) : []
 }
 
-function format(query) {
+export function format(query) {
   const fields = paths(query.fields)
   const expand = paths(query.expand)
   const has = (keys, name) => keys.some(key => key === name || key.startsWith(name + '.'))
@@ -63,11 +63,17 @@ export function file(ctx, row, query = {}) {
   return format(query).select(result)
 }
 
-export async function fileById(ctx, id, query) {
-  return id ? file(ctx, await ctx.db.one('SELECT * FROM file WHERE id=?', [id]), query) : null
+export async function fileById(ctx, id, query, relations) {
+  if (!id) return null
+  const row = relations ? relations.files.get(id) : await ctx.db.one('SELECT * FROM file WHERE id=?', [id])
+  return file(ctx, row, query)
 }
 
-async function author(ctx, id, query) {
+async function author(ctx, id, query, relations) {
+  if (relations) {
+    const row = relations.authors.get(String(id))
+    return row ? format(query).select(row) : null
+  }
   const row = await ctx.db.one('SELECT nickname,username FROM user WHERE id=?', [id])
   if (!row) return null
   const roles = await ctx.db.query(
@@ -105,15 +111,15 @@ async function ensureResourceUuid(ctx,row) {
   }
 }
 
-export async function resource(ctx, row, query = {}) {
+export async function resource(ctx, row, query = {}, relations) {
   if (!row) return null
   if (['v1/resource/view','v1/resource/index'].includes(ctx.route)) await ensureResourceUuid(ctx,row)
   const f = format(query)
   const out = { ...pick(row, ['id', 'name', 'uuid', 'type', 'image_id', 'created_at']), info: resourceInfo(row) }
   if (typeof row.hasSubtitle === 'boolean') out.hasSubtitle = row.hasSubtitle
-  if (f.include('file')) out.file = await fileById(ctx, row.file_id, f.child('file'))
-  if (f.include('image')) out.image = await fileById(ctx, row.image_id, f.child('image'))
-  if (f.expand('author')) out.author = await author(ctx, row.author_id, f.child('author'))
+  if (f.include('file')) out.file = await fileById(ctx, row.file_id, f.child('file'), relations)
+  if (f.include('image')) out.image = await fileById(ctx, row.image_id, f.child('image'), relations)
+  if (f.expand('author')) out.author = await author(ctx, row.author_id, f.child('author'), relations)
   return f.select(out)
 }
 
@@ -127,14 +133,14 @@ export function compactData(input, thumbnail) {
   return out
 }
 
-export async function space(ctx, row, query = {}) {
+export async function space(ctx, row, query = {}, relations) {
   if (!row) return null
   const f = format(query)
   const out = { ...row, data: compactData(decoded(row.data), row.image_id) }
   for (const key of ['mesh', 'file', 'image']) {
-    if (f.expand(key)) out[key] = await fileById(ctx, row[key + '_id'], f.child(key))
+    if (f.expand(key)) out[key] = await fileById(ctx, row[key + '_id'], f.child(key), relations)
   }
-  if (f.expand('user')) out.user = await author(ctx, row.user_id, f.child('user'))
+  if (f.expand('user')) out.user = await author(ctx, row.user_id, f.child('user'), relations)
   if (f.expand('verses')) {
     const { serialize } = await import('../scenes/models.js')
     const rows = await ctx.db.query('SELECT v.* FROM verse v JOIN verse_space s ON s.verse_id=v.id WHERE s.space_id=?', [row.id])
@@ -143,17 +149,18 @@ export async function space(ctx, row, query = {}) {
   return f.select(out)
 }
 
-export async function phototype(ctx, row, query = {}) {
+export async function phototype(ctx, row, query = {}, relations) {
   const f = format(query)
   const out = { ...row }
   for (const key of ['data', 'schema']) {
     if (Object.hasOwn(row, key)) out[key] = decoded(row[key])
   }
-  if (f.expand('image')) out.image = await fileById(ctx, row.image_id, f.child('image'))
-  if (f.expand('author')) out.author = await author(ctx, row.author_id, f.child('author'))
+  if (f.expand('image')) out.image = await fileById(ctx, row.image_id, f.child('image'), relations)
+  if (f.expand('author')) out.author = await author(ctx, row.author_id, f.child('author'), relations)
   if (f.expand('resource')) {
-    const linked = row.resource_id ? await ctx.db.one('SELECT * FROM resource WHERE id=?', [row.resource_id]) : null
-    out.resource = await resource(ctx, linked, f.child('resource'))
+    const linked = relations ? relations.resources.get(row.resource_id)
+      : row.resource_id && await ctx.db.one('SELECT * FROM resource WHERE id=?', [row.resource_id])
+    out.resource = await resource(ctx, linked, f.child('resource'), relations)
   }
   return f.select(out)
 }

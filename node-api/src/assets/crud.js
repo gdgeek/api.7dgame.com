@@ -7,6 +7,7 @@ import { serialize, syncMetaResources } from '../scenes/models.js'
 import { decoded as decodePhp } from '../scenes/canonical.js'
 import { requireManagement, subtitlesEnabled } from './access.js'
 import { compactData, decoded, file, phototype, pick, resource, space, withSubtitleAvailability } from './models.js'
+import { pageRelations } from './page-relations.js'
 import { initialize } from './initialization.js'
 import { placementErrors } from '../scenes/dependencies.js'
 import { storagePath } from './storage.js'
@@ -51,6 +52,20 @@ async function byType(ctx) {
   return phototype(ctx, row, { fields: 'id,data,title', expand: 'resource' })
 }
 
+function pageOrder(model, sort) {
+  // SpaceController has a fixed primary order. Elsewhere preserve all
+  // supported sort keys, breaking ties only after the final requested key.
+  if (model.table === 'space') return 'id DESC'
+  const sortable = ['id', 'created_at', model.owner, ...model.text, ...model.numbers, ...(model.json ?? []), ...(model.exact ?? [])]
+  const order = new Map()
+  for (const key of String(sort ?? '').split(',')) {
+    const field = key.replace(/^-/, '')
+    if (sortable.includes(field) && !order.has(field)) order.set(field, key.startsWith('-') ? 'DESC' : 'ASC')
+  }
+  if (!order.has('id')) order.set('id', [...order.values()].at(-1) ?? 'ASC')
+  return [...order].map(([field, direction]) => quote(field) + ' ' + direction).join(',')
+}
+
 async function listing(ctx, model) {
   const where = []
   const args = []
@@ -83,20 +98,14 @@ async function listing(ctx, model) {
       args.push(like ? containsPattern(value) : value)
     }
   }
-  const order = []
-  const sortable = ['id', 'created_at', owner, ...model.text, ...model.numbers, ...(model.json ?? []), ...(model.exact ?? [])]
-  if (table === 'space') order.push('id DESC')
-  for (const sort of String(ctx.query.sort ?? '').split(',')) {
-    const field = sort.replace(/^-/, '')
-    if (sortable.includes(field)) order.push(quote(field) + (sort.startsWith('-') ? ' DESC' : ' ASC'))
-  }
   const from = ' FROM ' + table + (where.length ? ' WHERE ' + where.join(' AND ') : '')
   const { total } = await ctx.db.one('SELECT COUNT(*) AS total' + from, args)
   const { limit, offset } = ctx.paginate(Number(total))
-  const rows = await ctx.db.query('SELECT *' + from + (order.length ? ' ORDER BY ' + order.join(',') : '') +
+  const rows = await ctx.db.query('SELECT *' + from + ' ORDER BY ' + pageOrder(model, ctx.query.sort) +
     ' LIMIT ? OFFSET ?', [...args, limit, offset])
   if (table === 'resource') await withSubtitleAvailability(ctx, rows)
-  return Promise.all(rows.map(row => render(ctx, row, ctx.query)))
+  const relations = await pageRelations(ctx.db, table, rows, ctx.query)
+  return Promise.all(rows.map(row => render(ctx, row, ctx.query, relations)))
 }
 
 async function fileAccess(ctx, row, create) {
