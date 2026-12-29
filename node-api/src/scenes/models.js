@@ -1,8 +1,9 @@
+import { metaResources, verseMetaLinks } from './meta-relations.js'
 import { definedRolesByUser } from '../identity/role-queries.js'
 import { resourceCounts, moduleCounts } from './dependencies.js'
 import { decoded, revision } from './canonical.js'
 import { tagRelations } from './tag-relations.js'
-import { file, resource, space, withSubtitleAvailability } from '../assets/models.js'
+import { file, resource, space } from '../assets/models.js'
 
 export const publicScene = `EXISTS (SELECT 1 FROM verse_property vp
   JOIN property p ON p.id=vp.property_id WHERE vp.verse_id=verse.id AND p.\`key\`='public')`
@@ -114,11 +115,21 @@ export async function serializePage(ctx, type, rows) {
       cache.organization = new Set(members.map(row => row.user_id))
     }
   }
+  if (type === 'meta') {
+    if (filterFields({ resources: true }, query).resources) {
+      cache.resources = await metaResources(ctx, ids, nested(query, 'resources'))
+    }
+    if (extra.includes('verseMetas')) cache.verseMetas = await verseMetaLinks(db, ids)
+  }
   if (extra.includes('author')) {
     const authors = await db.query('SELECT id,nickname,username FROM user WHERE id IN (?)', [authorIds])
     const roles = await definedRolesByUser(db, authors.map(row => row.id))
-    cache.authors = new Map(authors.map(({ id, username, nickname }) =>
-      [id, { username, nickname, roles: roles.get(String(id)) }]))
+    // Prefabs historically used the detail projection (nickname first).
+    const prefab = type === 'meta' && rows[0].prefab
+    cache.authors = new Map(authors.map(({ id, username, nickname }) => {
+      const names = prefab ? { nickname, username } : { username, nickname }
+      return [id, { ...names, roles: roles.get(String(id)) }]
+    }))
   }
   if (extra.includes('image')) {
     const imageIds = rows.map(row => row.image_id).filter(Boolean)
@@ -182,7 +193,9 @@ export async function serialize(ctx, type, row, query = ctx.query, cache = {}) {
     }
   }
   if (!verse && extra.includes('verseMetas')) {
-    result.verseMetas = (await db.query('SELECT * FROM verse_meta WHERE meta_id=?', [id])).map(link => filterFields(link, nested(query, 'verseMetas')))
+    const links = cache.verseMetas?.get(id) ?? await db.query('SELECT * FROM verse_meta WHERE meta_id=?', [id])
+    const fields = nested(query, 'verseMetas')
+    result.verseMetas = links.map(link => filterFields(link, fields))
   }
   if (verse && extra.includes('space')) {
     const s = await db.one('SELECT s.* FROM space s JOIN verse_space v ON s.id=v.space_id WHERE v.verse_id=?', [id])
@@ -193,9 +206,12 @@ export async function serialize(ctx, type, row, query = ctx.query, cache = {}) {
     result.metas = []
     for (const meta of metas) result.metas.push(await serialize(ctx, 'meta', meta, nested(query, 'metas')))
   }
-  if (verse ? extra.includes('resources') : 'resources' in result) {
-    const resources = await db.query(verse ? verseResources : 'SELECT r.* FROM resource r JOIN meta_resource mr ON mr.resource_id=r.id WHERE mr.meta_id=?', [id])
-    if (!verse) await withSubtitleAvailability(ctx, resources)
+  if (!verse && 'resources' in result) {
+    const resources = cache.resources ?? await metaResources(ctx, [id], nested(query, 'resources'))
+    result.resources = resources.get(id)
+  }
+  if (verse && extra.includes('resources')) {
+    const resources = await db.query(verseResources, [id])
     result.resources = []
     for (const r of resources) result.resources.push(await resource(ctx, r, nested(query, 'resources')))
   }
