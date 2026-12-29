@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import mime from 'mime-types'
 import { containsPattern } from '../sql-pattern.js'
+import { columnTextError, textError } from '../mysql-text.js'
 import { throttle } from '../identity/common.js'
 import { serialize, serializePage, syncMetaResources } from '../scenes/models.js'
 import { spacePage } from '../scenes/space-relations.js'
@@ -159,14 +160,25 @@ function label(table, field) {
 const fileFields = model => model.numbers.filter(key =>
   fileReferences.some(ref => ref.table === model.table && ref.column === key))
 
-async function validate(ctx, model, row, values, previous) {
+async function fieldErrors(db, model, row, values) {
   const errors = new Map()
-  const { table, unique = [] } = model
+  const { table, required, numbers, text } = model
   const invalid = (key, suffix) => {
     if (!errors.has(key)) errors.set(key, label(table, key) + suffix)
   }
-  validateFields(row, model, invalid)
+  validateFields(row, { required, numbers }, invalid)
+  for (const key of text) {
+    if (errors.has(key) || row[key] == null) continue
+    const issue = Object.hasOwn(values, key)
+      ? await columnTextError(db, table, key, values[key]) : textError(row[key])
+    if (issue) invalid(key, issue)
+  }
   validateAssetJson(model, row, values, invalid)
+  return { errors, invalid }
+}
+
+async function validate(ctx, model, row, values, previous, { errors, invalid }) {
+  const { table, unique = [] } = model
   // Keep existing measurement errors for scalar input. Invalid objects
   // must not be normalized through a potentially lossy JSON conversion.
   if (table === 'resource' && (!errors.has('info') || typeof values.info !== 'object')) {
@@ -217,10 +229,14 @@ export async function fillFileAttributes(ctx, values) {
   return values
 }
 
-async function deduplicate(ctx, row) {
-  if (typeof row.key !== 'string' || !row.key.trim()) return
+async function deduplicate(ctx, row, invalidKey) {
+  if (typeof row.key !== 'string') return
+  const key = row.key.trim()
+  // A trimmed key can still find an existing file even if the original
+  // value is too long to insert into a new row.
+  if (!key || (invalidKey && (key === row.key || await columnTextError(ctx.db, 'file', 'key', key)))) return
   const previous = await ctx.db.query('SELECT * FROM file WHERE user_id=? AND file.key=? ORDER BY id DESC',
-    [ctx.user.id, row.key.trim()])
+    [ctx.user.id, key])
   const url = String(row.url ?? '').split('?')[0]
   const hit = previous.find(r => !url || url === String(r.url).split('?')[0])
   if (hit && !url) await fileAccess(ctx, hit, true)
@@ -233,13 +249,7 @@ async function save(ctx, model, previous) {
   if (!previous) values[owner] = ctx.user.id
   if (owner === 'author_id') values.updater_id = ctx.user.id
   const row = { ...previous, ...values }
-  if (table === 'file') {
-    await fileAccess(ctx, row, !previous)
-    if (!previous) {
-      const hit = await deduplicate(ctx, row)
-      if (hit) return render(ctx, hit, ctx.query)
-    }
-  }
+  if (table === 'file') await fileAccess(ctx, row, !previous)
   if (table === 'meta') values.prefab = 1
   if (table === 'resource') {
     if (isSubtitle(row.type)) ctx.error(403, '请通过字幕资源接口管理该素材。')
@@ -248,7 +258,13 @@ async function save(ctx, model, previous) {
   if (table === 'space') {
     values.data = compactData(Object.hasOwn(values, 'data') ? values.data : decoded(row.data), row.image_id)
   }
-  const errors = await validate(ctx, model, row, values, previous)
+  const fields = await fieldErrors(ctx.db, model, row, values)
+  // Even looking up an unsupported file key can fail on older collations.
+  if (table === 'file' && !previous) {
+    const hit = await deduplicate(ctx, row, fields.errors.has('key'))
+    if (hit) return render(ctx, hit, ctx.query)
+  }
+  const errors = await validate(ctx, model, row, values, previous, fields)
   if (errors) return errors
   if (table === 'space' && values.data && typeof values.data === 'object') {
     // Develop's Space::beforeValidate encodes arrays before Yii binds the

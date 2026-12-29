@@ -1,4 +1,5 @@
 import { isStorableJson } from '../mysql-json.js'
+import { textError } from '../mysql-text.js'
 import { canReviseEncodedJson } from '../scenes/canonical.js'
 import { measuredResource } from './initialization.js'
 
@@ -25,8 +26,8 @@ export function validateFields(row, { required = [], text = [], numbers = [] }, 
   for (const key of text) {
     const value = row[key]
     if (value == null) continue
-    if (typeof value !== 'string') invalid(key, '必须是一条字符串。')
-    else if (value.length > 510 || [...value].length > 255) invalid(key, '只能包含至多255个字符。')
+    const issue = textError(value)
+    if (issue) invalid(key, issue)
   }
 }
 
