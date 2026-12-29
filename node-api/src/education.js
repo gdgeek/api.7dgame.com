@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { containsPattern } from './sql-pattern.js'
 import { phpJson } from './format.js'
 import { principalColumn } from './database.js'
-import { decoded, pick } from './assets/models.js'
+import { decoded } from './assets/models.js'
+import { educationFields, references } from './education/fields.js'
 import { fileLinkWrite, referenceWrite, validFileLink } from './assets/file-link-write.js'
 import { groupPage } from './education/group-models.js'
 import { enrollmentWrite, isEnrollment, validateEnrollment } from './education/enrollment.js'
@@ -106,33 +107,14 @@ async function find(ctx, type, id, lock = false) {
 
 async function save(ctx,type,existing,body = ctx.body) {
   const { db } = ctx, config = models[type]
-  const fields = pick(body,config.fields)
-  const errors = []
-  const labels = { name:'名字',description:'描述',image_id:'Image ID',user_id:'User ID',principal_id:'Principal ID',
-    group_id:'Group ID',class_id:'Class ID',school_id:'School ID',verse_id:'Verse ID' }
-  const references = { image_id:'file',class_id:'edu-class',user_id:'user',principal_id:'user',group_id:'group',school_id:'edu-school',verse_id:'verse' }
-  const invalid = (field,message) => errors.push({field,message:labels[field] + message})
-  const empty = v => v == null || typeof v === 'string' && !v.trim() || Array.isArray(v) && !v.length
-  for (const field of config.required ?? []) {
-    if (empty((Object.hasOwn(fields,field) ? fields : existing)?.[field])) invalid(field,'不能为空。')
-  }
-  for (const field of config.fields) {
-    const value = fields[field]
-    if (field === 'info' && value != null) fields.info = JSON.stringify(value)
-    else if (field === 'principal_id' && value != null && empty(value)) invalid(field,'必须是整数。')
-    else if (empty(value)) continue
-    else if (Object.hasOwn(references,field)) {
-      if (!['string','number'].includes(typeof value) || !/^\s*[+-]?\d+\s*$/.test(value)) invalid(field,'必须是整数。')
-    } else if (typeof value !== 'string') invalid(field,'必须是一条字符串。')
-    else if (field === 'name' && [...value].length > 255) invalid(field,'只能包含至多255个字符。')
-  }
+  const { fields, errors, invalid } = await educationFields(db, type, config, existing, body)
   // Yii runs the exist validators after required/integer, in rule order.
   if (isEnrollment(type)) {
     await validateEnrollment(db, type, fields, existing, errors, invalid)
   } else {
     for (const [field,target] of Object.entries(references)) {
       const value = fields[field]
-      if (empty(value) || errors.some(e=>e.field===field)) continue
+      if (value == null || errors.some(e=>e.field===field)) continue
       const found = field === 'principal_id' ? ctx.referencedUsers?.has(+value) :
         target === 'file' ? await validFileLink(ctx, value) : await child(db,target,value)
       if (!found) invalid(field,'是无效的。')
