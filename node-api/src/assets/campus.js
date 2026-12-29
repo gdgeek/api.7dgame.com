@@ -10,7 +10,7 @@ import {
 import { campusPage, campusPreview } from './campus-read.js'
 import { assignResource, campusUpload } from './campus-upload.js'
 import { CampusStorageError } from './campus-storage.js'
-import { importScene, parseZip, validatePackage } from './packages.js'
+import { parseZip, validatePackage } from './packages.js'
 import { removeUnusedResourceFiles } from './resource-file-cleanup.js'
 
 export { manageable } from './campus-policy.js'
@@ -101,7 +101,7 @@ async function apply(ctx, action, target, orgId, batch, prepared) {
       }
       if (action === 'clear-content') return clear(db, user_id)
       if (action === 'upload-resource') return assignResource(db, user_id, prepared)
-      const imported = await importScene({ ...ctx, db, user }, prepared, ctx.user.id)
+      const imported = await prepared({ ...ctx, db, user })
       return { verse_id: imported.verseId, meta_id_map: imported.metaIdMap, resource_id_map: imported.resourceIdMap }
     }, action === 'password' ? accountSaveOptions : undefined)
     return { ...result, success: true, message: success, ...extra }
@@ -146,8 +146,7 @@ async function campus(ctx, action) {
   if (action === 'password' && sharedWrite(ctx)) return forwardSharedWrite(ctx)
   let prepared
   if (action === 'import-scene-zip') {
-    prepared = await parseZip(ctx)
-    await validatePackage(ctx, prepared)
+    prepared = await validatePackage(ctx, await parseZip(ctx))
   }
   if (action === 'upload-resource') prepared = await campusUpload(ctx)
   const results = []

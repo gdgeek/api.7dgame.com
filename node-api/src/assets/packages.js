@@ -15,9 +15,11 @@ import { placementErrors } from '../scenes/dependencies.js'
 import { fillFileAttributes } from './crud.js'
 import { requireManagement } from './access.js'
 import { assertFields } from './validation.js'
+import { checkImportCode, checkImportText, importName, validate, version } from './package-fields.js'
 import { downloadRange } from './storage.js'
 
-const version = 1
+export { importName }
+
 const maxSceneSize = 64 * 1024 * 1024
 const inflate = promisify(inflateRaw)
 const json = value => value == null ? null : stringifyIntegerJson(value)
@@ -127,78 +129,9 @@ export async function parseZip(ctx) {
   ctx.error(400, 'Invalid JSON in scene.json')
 }
 
-function validate(ctx, data) {
-  const fail = field => ctx.error(400, 'Missing required field: ' + field)
-  function requireFields(row, prefix, keys) {
-    for (const key of keys) {
-      if (row?.[key] == null || row[key] === '') fail(prefix + '.' + key)
-    }
-    if (row.image != null) {
-      const missing = ['url', 'filename', 'key'].filter(key => row.image[key] == null || row.image[key] === '')
-      if (missing.length) fail(missing.map(key => prefix + '.image.' + key).join(', '))
-      assertFields(ctx, prefix + '.image', row.image)
-    }
-  }
-  if (!data?.verse || typeof data.verse !== 'object') fail('verse')
-  const verse = data.verse
-  requireFields(verse, 'verse', ['name', 'uuid'])
-  for (const name of ['data', 'version']) if (!Object.hasOwn(verse, name)) fail('verse.' + name)
-  for (const field of ['metas', 'resources', 'resourceFileMappings', 'metaResourceLinks']) {
-    if (Object.hasOwn(data, field) && !Array.isArray(data[field])) ctx.error(400, 'Invalid ' + field)
-  }
-  data.metas?.forEach((meta, index) => requireFields(meta, 'metas[' + index + ']', ['title', 'uuid']))
-  data.resourceFileMappings?.forEach((r, index) =>
-    requireFields(r, 'resourceFileMappings[' + index + ']', ['originalUuid', 'fileId', 'name', 'type']))
-  const supplied = parseInt(verse.version, 10) || 0
-  if (supplied !== version) ctx.error(400, 'Version mismatch: package version is ' + supplied + ', but current system version is ' + version)
-
-  // Check both exported archives with embedded files and pre-uploaded mappings.
-  // These checks also run before starting a batch distribution to campus users.
-  if (typeof verse.name !== 'string' || !verse.name.trim()) ctx.error(400, 'Invalid verse.name')
-  assertFields(ctx, 'verse', verse, { text: ['description'] })
-  validateCode(ctx, 'verse', verse.verseCode)
-  data.metas?.forEach((meta, index) => {
-    const path = 'metas[' + index + ']'
-    if (typeof meta.title !== 'string' || !meta.title.trim()) ctx.error(400, 'Invalid ' + path + '.title')
-    assertFields(ctx, path, meta, { numbers: ['prefab'] })
-    validateCode(ctx, 'meta', meta.metaCode)
-  })
-  const source = data.resourceFileMappings?.length ? 'resourceFileMappings' : 'resources'
-  data[source]?.forEach((row, index) => {
-    const path = source + '[' + index + ']'
-    if (source === 'resources') {
-      requireFields(row, path, ['name', 'type', 'file'])
-      assertFields(ctx, path + '.file', row.file)
-    }
-    if (typeof row.name !== 'string' || !importName(row.name).trim()) ctx.error(400, 'Invalid ' + path + '.name')
-    assertFields(ctx, path, row, { required: ['type'], text: ['type'] })
-  })
-}
-
 function batchTimestamp() {
   // PHP application timezone is Asia/Shanghai, independent of the DB/session timezone.
   return '_' + new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 19).replace('T', '_').replaceAll(':', '-')
-}
-
-export function importName(value, timestamp = '') {
-  let name = timestamp ? String(value).trim() : String(value)
-  for (;;) {
-    const previous = name
-    if (timestamp) name = name.replace(/ - (副本|Copy|コピー|สำเนา)$/, '').trim()
-    const suffix = /（副本 (\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)）$/.exec(name) ||
-      (timestamp && /_(\d{4}-\d\d-\d\d)_(\d\d-\d\d-\d\d)$/.exec(name))
-    if (suffix) {
-      const date = suffix[1] + 'T' + suffix[2].replaceAll('-', ':') + '.000Z'
-      const parsed = new Date(date)
-      if (Number.isFinite(parsed.getTime()) && parsed.toISOString() === date && !date.startsWith('0000')) {
-        name = name.slice(0, suffix.index)
-        if (timestamp) name = name.trim()
-      }
-    }
-    if (name === previous) break
-  }
-  if (timestamp && !name) throw new Error('Scene or entity name must contain a non-empty base name.')
-  return [...name].slice(0, 255 - timestamp.length).join('') + timestamp
 }
 
 // IdRemapper treats numeric strings and UUIDs as eligible only for meta_id.
@@ -225,21 +158,10 @@ export function remap(input, resources, metas) {
   return result
 }
 
-function validateCode(ctx, type, code) {
-  if (code == null) return
-  if (typeof code !== 'object' || (Array.isArray(code) && code.length)) ctx.error(400, 'Invalid ' + type + 'Code')
-  for (const field of ['lua', 'js', 'blockly']) {
-    if (code[field] != null && typeof code[field] !== 'string') ctx.error(400, 'Invalid ' + type + 'Code')
-  }
-  // verse_code.blockly is TEXT, meta_code.blockly is MEDIUMTEXT.
-  if (Buffer.byteLength(code.blockly ?? '') > (type === 'verse' ? 65535 : 16777215)) {
-    ctx.error(400, 'Invalid ' + type + 'Code.blockly')
-  }
-}
-
 async function addCode(ctx, type, id, code) {
   if (!code || !Object.keys(code).length) return
   const fields = pick(code, ['lua', 'js', 'blockly'])
+  await checkImportCode(ctx, type, fields)
   await ctx.db.query('INSERT INTO ' + type + '_code SET ?', [{ ...fields, [type + '_id']: id }])
 }
 
@@ -260,6 +182,7 @@ async function insertScene(ctx, data) {
     if (fields.size === '') fields.size = null
     const values = await fillFileAttributes(ctx, fields)
     assertFields(ctx, 'file', values)
+    await checkImportText(ctx, 'file', values)
     const { insertId } = await db.query('INSERT INTO file SET ?', [{ ...values, user_id: user.id }])
     if (input.id != null) files.set(String(input.id), insertId)
     return insertId
@@ -278,6 +201,7 @@ async function insertScene(ctx, data) {
     const name = importName(mapping.name)
     const issue = initialize(source)
     if (issue) ctx.error(422, 'Resource ' + name + ': ' + issue)
+    await checkImportText(ctx, 'resource', { name, type: mapping.type })
     const { insertId } = await db.query('INSERT INTO resource SET ?', [{
       ...ownership, uuid: randomUUID(), name, type: mapping.type,
       info: json(source.info), file_id: mapping.fileId, image_id: await createFile(mapping.image)
@@ -286,9 +210,10 @@ async function insertScene(ctx, data) {
     if (mapping.originalId != null) resourceNumbers.set(String(mapping.originalId), insertId)
   }
 
+  const scene = { name: importName(verse.name, timestamp), description: verse.description ?? null }
+  await checkImportText(ctx, 'verse', scene)
   const { insertId: verseId } = await db.query('INSERT INTO verse SET ?', [{
-    ...ownership, uuid: randomUUID(), name: importName(verse.name, timestamp),
-    description: verse.description ?? null, image_id: await createFile(verse.image)
+    ...ownership, uuid: randomUUID(), ...scene, image_id: await createFile(verse.image)
   }])
   await addCode(ctx, 'verse', verseId, verse.verseCode)
   const resourceIds = new Map([...resourceNumbers, ...resourceUuids])
@@ -300,6 +225,7 @@ async function insertScene(ctx, data) {
     }
     const issues = await placementErrors(db, 'meta', fields.data)
     if (issues.length) ctx.error(422, issues[0])
+    await checkImportText(ctx, 'meta', fields)
     const { insertId } = await db.query('INSERT INTO meta SET ?', [fields])
     metaUuids.set(String(meta.uuid), insertId)
     if (meta.id != null) metaNumbers.set(String(meta.id), insertId)
@@ -333,13 +259,22 @@ async function validateFileIds(ctx, data, actor) {
 
 export async function validatePackage(ctx, data) {
   validate(ctx, data)
-  return validateFileIds(ctx, data, ctx.user.id)
+  const actor = ctx.user.id
+  await validateFileIds(ctx, data, actor)
+  // Only the package and the database schema are shared. Each recipient
+  // still needs an independent transaction with a fresh ownership check.
+  const columns = new Map()
+  return recipient => storePackage(recipient, data, actor, columns)
 }
 
 export async function importScene(ctx, data, actor = ctx.user.id) {
   validate(ctx, data)
+  return storePackage(ctx, data, actor, new Map())
+}
+
+function storePackage(ctx, data, actor, packageColumns) {
   return ctx.db.transaction(async db => {
-    const tx = { ...ctx, db }
+    const tx = { ...ctx, db, packageColumns }
     await validateFileIds(tx, data, actor)
     return insertScene(tx, data)
   })
