@@ -1,5 +1,6 @@
+import { accountSaveOptions, ensureUserInfo } from './account-initialization.js'
 import { requireCredentials, revokeUserSessions } from './auth.js'
-import { ensureUserInfo, hashPassword, localDate, now, passwordErrors, randomKey, secretMatches, verifyPassword } from './common.js'
+import { hashPassword, localDate, now, passwordErrors, randomKey, secretMatches, verifyPassword } from './common.js'
 import { mailKeys, sendCode, validEmail } from './mail.js'
 import { proxyLifecycle } from './provider.js'
 
@@ -153,7 +154,7 @@ async function verifyEmail(ctx) {
     await ensureUserInfo(db, id)
     await verification.consume()
     await ctx.redis.del(changeKey(ctx))
-  })
+  }, accountSaveOptions)
   return { success: true, message: '邮箱验证并绑定成功', data: { user: { id, username, email, email_verified_at: verified } } }
 }
 
@@ -186,7 +187,7 @@ async function unbind(ctx) {
     await ensureUserInfo(db, id)
     if (verification) await verification.consume()
     await ctx.redis.del(changeKey(ctx))
-  })
+  }, accountSaveOptions)
   return { success: true, message: '邮箱解绑成功', data: { user: { id, email: null, email_verified_at: null } } }
 }
 
@@ -234,7 +235,7 @@ async function changePassword(ctx) {
     const result = await db.query('UPDATE user SET password_hash=? WHERE id=? AND password_hash=?', [hash, id, password_hash])
     if (!result.affectedRows) throw new Failure('CHANGE_FAILED', '修改密码失败，请稍后重试', 500)
     await ensureUserInfo(db, id)
-  })
+  }, accountSaveOptions)
   await revokeUserSessions(ctx, id)
   return { success: true, message: '密码修改成功，请重新登录' }
 }
@@ -269,7 +270,7 @@ async function reset(ctx) {
     if (!result.affectedRows) throw new Failure('INVALID_CODE', '用户不存在')
     await ensureUserInfo(db, record.user_id)
     await verification.consume()
-  })
+  }, accountSaveOptions)
   await revokeUserSessions(ctx, record.user_id)
   return { success: true, message: '密码重置成功，请使用新密码登录' }
 }

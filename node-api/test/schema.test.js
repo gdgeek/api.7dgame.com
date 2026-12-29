@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { connect } from '../src/database.js'
 import { can } from '../src/identity/rbac.js'
+import { lifecycleRoutes } from '../src/identity/lifecycle.js'
 import { userRoutes } from '../src/identity/users.js'
 import { users } from '../src/management/queries.js'
 import { batch, changeRole, create, update } from '../src/management/commands.js'
@@ -150,7 +151,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         [{ item_name:'fixture_role' }, { item_name:'fixture_role' }])
     })
 
-    await t.test('distinct new accounts can finish their profile checks concurrently', async () => {
+    async function overlapProfileInserts(work) {
       const ready = Promise.withResolvers()
       let waiting = 0
       const timer = setTimeout(() => ready.reject(new Error('Profile writes did not overlap')), 10000)
@@ -168,13 +169,42 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         }), options),
       }
       try {
-        const responses = await Promise.all(['parallel_a', 'parallel_b'].map(username => create({
+        const responses = await work(concurrent)
+        assert.equal(waiting, 2)
+        return responses
+      } finally { clearTimeout(timer) }
+    }
+
+    await t.test('distinct new accounts can finish their profile checks concurrently', async () => {
+      const responses = await overlapProfileInserts(concurrent =>
+        Promise.all(['parallel_a', 'parallel_b'].map(username => create({
           db:concurrent, status:assert.fail,
           body:{ username, password:'FixtureOnly!-' + randomBytes(12).toString('hex') + '7' },
-        })))
-        assert.equal(waiting, 2)
-        assert.deepEqual(responses.map(row => row.code), [0, 0])
-      } finally { clearTimeout(timer) }
+        }))))
+      assert.deepEqual(responses.map(row => row.code), [0, 0])
+    })
+
+    await t.test('unrelated legacy accounts can save missing profiles through different routes concurrently', async () => {
+      const email = 'unverified@example.invalid'
+      await db.query("INSERT INTO user (id,username,email) VALUES (6,'profile_a',NULL),(7,'profile_b',?)", [email])
+      const results = await overlapProfileInserts(concurrent => {
+        const request = { db:concurrent, env:{}, req:{ headers:{} }, error:assert.fail }
+        return Promise.all([
+          userRoutes['v1/person/update']({
+            ...request, route:'v1/person/update', user:{ id:2, roles:['admin'] },
+            params:{ id:6 }, body:{ nickname:'updated' },
+          }),
+          lifecycleRoutes['v1/email/unbind']({
+            ...request, route:'v1/email/unbind', user:{ id:7, email, email_verified_at:null },
+            redis:{ del:async () => 1 }, status:assert.fail,
+          }),
+        ])
+      })
+      assert.deepEqual(results.map(row => row.success), [true,true])
+      assert.deepEqual(await db.query('SELECT user_id FROM user_info WHERE user_id IN (6,7) ORDER BY user_id'),
+        [{ user_id:6 }, { user_id:7 }])
+      assert.deepEqual(await db.one('SELECT nickname FROM user WHERE id=6'), { nickname:'updated' })
+      assert.deepEqual(await db.one('SELECT email FROM user WHERE id=7'), { email:null })
     })
 
     await t.test('late username and email conflicts preserve each account endpoint response', async () => {

@@ -1,10 +1,17 @@
 import { grantAccountRoles } from './role-assignment.js'
 
-// New accounts own their user row before locking related records. Match
-// Identity's isolation so checks for absent rows do not lock a shared gap
-// between unrelated accounts that are being created concurrently.
-export function newAccountTransaction(db, work) {
-  return db.transaction(work, { isolation: 'READ COMMITTED' })
+// Account saves must first own the user row. This serializes saves of the
+// same user, while READ COMMITTED prevents absent profile lookups from
+// locking a shared index gap between unrelated accounts.
+export const accountSaveOptions = Object.freeze({ isolation: 'READ COMMITTED' })
+
+// Yii User::afterSave creates a missing profile even for partial updates.
+// user_info.user_id is not unique. Call after locking or updating the user
+// row in the same transaction to avoid duplicate profiles.
+export async function ensureUserInfo(db, id) {
+  if (!await db.one('SELECT id FROM user_info WHERE user_id=? LIMIT 1 FOR UPDATE', [id])) {
+    await db.query('INSERT INTO user_info(user_id) VALUES(?)', [id])
+  }
 }
 
 // Legacy associations may outlive a user. A conflict must roll back the new

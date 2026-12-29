@@ -1,4 +1,4 @@
-import { ExistingAccountDataError, initializeAccount, newAccountTransaction } from './account-initialization.js'
+import { accountSaveOptions, ensureUserInfo, ExistingAccountDataError, initializeAccount } from './account-initialization.js'
 import { AccountConflict, findUsername, writeAccountRow } from './account-conflict.js'
 import { replaceAccountRoles } from './role-assignment.js'
 import { error } from '../http.js'
@@ -6,7 +6,7 @@ import { file } from '../assets/models.js'
 import { people, person } from './people.js'
 import { accountData, updateProfile } from './profile.js'
 import { accessToken, revokeUserSessions } from './auth.js'
-import { enabled, ensureUserInfo, hashPassword, isId, now, organizations, passwordErrors, randomKey, roleNames, secretMatches } from './common.js'
+import { enabled, hashPassword, isId, now, organizations, passwordErrors, randomKey, roleNames, secretMatches } from './common.js'
 import { forwardSharedWrite, iamSecret, revocationSecret, shadow, sharedWrite, sharedWritePhase } from './provider.js'
 
 const sorted = values => JSON.stringify(values.map(String).sort())
@@ -128,10 +128,10 @@ async function create(ctx) {
   if (errors.length) ctx.error(400, errors[0])
   const hash = await hashPassword(ctx.body.password)
   try {
-    return await newAccountTransaction(ctx.db, async db => {
+    return await ctx.db.transaction(async db => {
       const user = await createAccount(db, username, hash)
       return { access_token: await accessToken(ctx, user), code: 20000 }
-    })
+    }, accountSaveOptions)
   } catch (error) {
     if (error instanceof AccountConflict) taken()
     throw error
@@ -182,7 +182,7 @@ function mutate(action) {
       await db.query('UPDATE user SET nickname=? WHERE id=?', [nickname, id])
       await ensureUserInfo(db, id)
       return { success: true, data: { ...target, nickname, organizations: await organizations(db, id) } }
-    })
+    }, action === 'update' ? accountSaveOptions : undefined)
   })
 }
 

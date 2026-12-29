@@ -1,3 +1,4 @@
+import { accountSaveOptions, ensureUserInfo } from '../identity/account-initialization.js'
 import { containsPattern } from '../sql-pattern.js'
 import { requireCredentials } from '../identity/auth.js'
 import { forwardSharedWrite, sharedWrite } from '../identity/provider.js'
@@ -100,17 +101,14 @@ async function apply(ctx, action, target, orgId, batch, prepared) {
         [ctx.user.id, orgId])) throw new Error('Organization changed')
       if (action === 'password') {
         await db.query('UPDATE user SET password_hash=?,updated_at=? WHERE id=?', [hash, now(), user_id])
-        // User::afterSave initializes the profile on the first save of older accounts.
-        if (!await db.one('SELECT id FROM user_info WHERE user_id=? LIMIT 1 FOR UPDATE', [user_id])) {
-          await db.query('INSERT INTO user_info(user_id) VALUES(?)', [user_id])
-        }
+        await ensureUserInfo(db, user_id)
         return {}
       }
       if (action === 'clear-content') return clear(db, user_id)
       if (action === 'upload-resource') return assignResource(db, user_id, prepared)
       const imported = await importScene({ ...ctx, db, user }, prepared, ctx.user.id)
       return { verse_id: imported.verseId, meta_id_map: imported.metaIdMap, resource_id_map: imported.resourceIdMap }
-    })
+    }, action === 'password' ? accountSaveOptions : undefined)
     return { ...result, success: true, message: success, ...extra }
   } catch (err) {
     // Database errors may include credentials, uploaded data or raw statements.

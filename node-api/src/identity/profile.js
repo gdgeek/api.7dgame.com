@@ -1,3 +1,4 @@
+import { accountSaveOptions } from './account-initialization.js'
 import { file, fileById } from '../assets/models.js'
 import { isId, localDate, now, organizations, roleNames } from './common.js'
 import { sharedWritePhase } from './route-policy.js'
@@ -63,8 +64,6 @@ async function profilePatch(ctx) {
 
 export async function updateProfile(ctx) {
   const { nickname, changes } = await profilePatch(ctx)
-  // The account serializes first writes for this user. READ COMMITTED avoids
-  // locking the same empty user_info index gap for unrelated accounts.
   return ctx.db.transaction(async db => {
     const user = await db.one(
       'SELECT id,username,nickname,email,email_verified_at FROM user WHERE id=? FOR UPDATE', [ctx.user.id])
@@ -82,5 +81,5 @@ export async function updateProfile(ctx) {
     if (!existing) await db.query('INSERT INTO user_info SET ?', [{ user_id: user.id, ...changes }])
     else if (Object.keys(changes).length) await db.query('UPDATE user_info SET ? WHERE id=?', [changes, existing.id])
     return accountData({ ...ctx, db }, user)
-  }, { isolation: 'READ COMMITTED' })
+  }, accountSaveOptions)
 }

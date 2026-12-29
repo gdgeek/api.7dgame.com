@@ -1,7 +1,8 @@
+import { accountSaveOptions, ensureUserInfo } from './account-initialization.js'
 import { createPrivateKey, createPublicKey } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { jwtVerify, SignJWT } from 'jose'
-import { deviceAssignmentsAllowed, digest, ensureUserInfo, isId, localDate, now, randomKey, roleNames, throttle, verifyPassword } from './common.js'
+import { deviceAssignmentsAllowed, digest, isId, localDate, now, randomKey, roleNames, throttle, verifyPassword } from './common.js'
 import { auditLogin, canFallback, providerAuth, sharedWritePhase, touchSharedUser, useIdentity } from './provider.js'
 import { claimCodeVersion, normalizeCode, resolveCode } from './codes.js'
 
@@ -252,7 +253,7 @@ async function saveOnRefresh(ctx, user) {
     if (!row?.username?.trim()) ctx.error(400, 'save error')
     await db.query('UPDATE user SET updated_at=? WHERE id=?', [now(), user.id])
     await ensureUserInfo(db, user.id)
-  })
+  }, accountSaveOptions)
 }
 
 async function refresh(ctx) {

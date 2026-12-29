@@ -1,4 +1,4 @@
-import { initializeAccount, newAccountTransaction } from '../identity/account-initialization.js'
+import { accountSaveOptions, initializeAccount } from '../identity/account-initialization.js'
 import { AccountConflict, findUsername, writeAccountRow } from '../identity/account-conflict.js'
 import { replaceAccountRoles } from '../identity/role-assignment.js'
 import { hashPassword, isId, now, passwordErrors, randomKey, roleNames } from '../identity/common.js'
@@ -54,10 +54,10 @@ export async function create(ctx) {
   if (await findUsername(db, body.username)) return conflict(ctx, 'username')
   try {
     const fields = await userFields(body)
-    return await newAccountTransaction(db, async tx => {
+    return await db.transaction(async tx => {
       const row = await insertUser(tx, fields, 'user', ids)
       return { code: 0, data: await managed(tx, row, ['user']) }
-    })
+    }, accountSaveOptions)
   } catch (error) {
     if (error instanceof OrganizationRemoved) return missingOrganization(ctx)
     if (error instanceof AccountConflict) return conflict(ctx, error.field)
@@ -90,7 +90,7 @@ export async function batch(ctx) {
     else {
       try {
         const fields = await userFields({ ...entry, username })
-        const { id } = await newAccountTransaction(ctx.db, tx => insertUser(tx, fields, role, ids))
+        const { id } = await ctx.db.transaction(tx => insertUser(tx, fields, role, ids), accountSaveOptions)
         results.push({ index, username, success: true, id })
         success++
       } catch (error) {
@@ -157,7 +157,7 @@ export async function update(ctx) {
       const data = await managed(tx, { ...current, ...changes })
       if (passwordHash) await revokeUserSessions({ ...ctx, db: tx }, id)
       return { code: 0, data }
-    }, { isolation: 'READ COMMITTED' })
+    }, accountSaveOptions)
   } catch (error) {
     if (error instanceof AccountConflict) return conflict(ctx, error.field)
     return fail(ctx, 500, 5000, '更新用户失败')

@@ -95,15 +95,6 @@ export async function organizationsByUser(db, ids) {
   return memberships
 }
 
-// Yii User::afterSave creates a missing profile even for partial updates.
-// user_info.user_id is not unique. Call after locking or updating the user
-// row in the same transaction to avoid duplicate profiles.
-export async function ensureUserInfo(db, id) {
-  if (!await db.one('SELECT id FROM user_info WHERE user_id=? LIMIT 1 FOR UPDATE', [id])) {
-    await db.query('INSERT INTO user_info(user_id) VALUES(?)', [id])
-  }
-}
-
 // Keep one sliding window per account or address, even across Node replicas.
 const consume = `
 local clock = redis.call('TIME')
