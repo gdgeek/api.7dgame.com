@@ -5,6 +5,7 @@ import { positive } from './listing.js'
 import { checkStorage, publish } from './publication.js'
 import { placementErrors } from './dependencies.js'
 import { fileLinkWrite, validFileLink } from '../assets/file-link-write.js'
+import { columnTextError, fitsTextBytes } from '../mysql-text.js'
 
 const publicationFields = ['snapshotId', 'publicationVersionId', 'contentHash', 'schemaVersion', 'language']
 const copyPublication = source => Object.fromEntries(publicationFields.filter(k => source[k] != null).map(k => [k, source[k]]))
@@ -125,8 +126,8 @@ async function attributes(ctx, type, payload, row = {}) {
     if (!Object.hasOwn(body, key)) continue
     const value = body[key]
     const label = key === 'name' ? '名字' : key[0].toUpperCase() + key.slice(1)
-    if (value != null && typeof value !== 'string') errors[key] = [label + '必须是一条字符串。']
-    else if (value && Array.from(value).length > 255) errors[key] = [label + '只能包含至多255个字符。']
+    const issue = value == null ? null : await columnTextError(ctx.db, type, key, value)
+    if (issue) errors[key] = [label + issue]
     else fields[key] = value
   }
   if (fields.uuid && fields.uuid !== row.uuid && await ctx.db.one(`SELECT id FROM ${type} WHERE uuid=? AND id<>?`, [fields.uuid, row.id ?? 0])) {
@@ -225,10 +226,14 @@ export async function remove(ctx, type) {
 
 async function saveCode(ctx, type, id) {
   const { blockly = null, js = null, lua = null } = ctx.body
-  if ([blockly, js, lua].some(v => v != null && typeof v !== 'string')) ctx.error(400, 'Invalid script; nothing was saved')
+  const table = type + '_code'
+  for (const [field, value] of Object.entries({ blockly, js, lua })) {
+    if (value != null && !await fitsTextBytes(ctx.db, table, field, value)) {
+      ctx.error(400, 'Invalid script; nothing was saved')
+    }
+  }
   // The parent row is locked by write(). Updating an existing script via
   // INSERT ... ON DUPLICATE would consume an ID even on an identical save.
-  const table = type + '_code'
   const fk = type + '_id'
   const previous = await ctx.db.one('SELECT id FROM ' + table + ' WHERE ' + fk + '=? FOR UPDATE',[id])
   if (previous) await ctx.db.query('UPDATE ' + table + ' SET blockly=?,js=?,lua=? WHERE id=?',[blockly,js,lua,previous.id])
