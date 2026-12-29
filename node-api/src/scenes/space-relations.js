@@ -9,15 +9,9 @@ export async function versesBySpace(ctx, ids, query) {
     'WHERE s.space_id IN (?) ORDER BY s.space_id,s.id', [ids])
   if (!rows.length) return result
 
-  // A single space can contain more than a page of scenes. Keep the same
-  // upper bound as the scene list for every permission and relation lookup.
-  const { serializePage } = await import('./models.js')
-  for (let start = 0; start < rows.length; start += 100) {
-    const batch = rows.slice(start, start + 100)
-    const verses = batch.map(({ linked_space, ...verse }) => verse)
-    const items = await serializePage(ctx, 'verse', verses, { query, detail:true })
-    batch.forEach(({ linked_space }, index) => result.get(linked_space).push(items[index]))
-  }
+  const { relatedVerses } = await import('./models.js')
+  const items = await relatedVerses(ctx, rows.map(({ linked_space, ...verse }) => verse), query)
+  rows.forEach(({ linked_space }, index) => result.get(linked_space).push(items[index]))
   return result
 }
 

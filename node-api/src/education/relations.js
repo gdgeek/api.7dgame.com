@@ -1,6 +1,13 @@
 import { rolesByUser } from '../identity/role-queries.js'
+import { file } from '../assets/models.js'
 
 const batchSize = 200
+const expand = query => String(query.expand || '').split(/\s*,\s*/)
+export const extras = query => new Set(expand(query).map(path => path.split('.')[0]))
+export const nested = (query, key) => ({
+  expand: expand(query).filter(path => path.startsWith(key + '.')).map(path => path.slice(key.length + 1)).join(','),
+})
+export const lookup = (map, id) => id == null ? null : map.get(Number(id)) ?? null
 
 // IDs can still be numeric strings in the response to a write. Compare
 // normalized keys without changing the attributes returned to the caller.
@@ -17,6 +24,11 @@ export async function relatedRows(db, sql, ids) {
     for (const row of await db.query(sql, [page])) result.push(row)
   }
   return result
+}
+
+export async function imagesById(ctx, rows, query) {
+  const files = await relatedRows(ctx.db, 'SELECT * FROM file WHERE id IN (?)', rows.map(row => row.image_id))
+  return new Map(files.map(row => [row.id, file(ctx, row, query)]))
 }
 
 export async function accountsById(db, ids, withRoles) {

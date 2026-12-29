@@ -91,6 +91,19 @@ function nested(query, name) {
   return { fields: select(query.fields), expand: select(query.expand) }
 }
 
+// A group or space may have hundreds of links. Bound all secondary queries
+// by page size and restore repeated links after projecting distinct scenes.
+export async function relatedVerses(ctx, rows, query) {
+  const unique = [...new Map(rows.map(row => [row.id, row])).values()]
+  const projected = new Map()
+  for (let start = 0; start < unique.length; start += 100) {
+    const batch = unique.slice(start, start + 100)
+    const values = await serializePage(ctx, 'verse', batch, { query, detail:true })
+    batch.forEach(({ id }, index) => projected.set(id, values[index]))
+  }
+  return rows.map(row => projected.get(row.id))
+}
+
 // List pages can include up to 100 scenes. Prefetch only the requested relations,
 // with a per-page lifetime so another user's permission decisions cannot leak.
 export async function serializePage(ctx, type, rows, { query = ctx.query, detail = false } = {}) {

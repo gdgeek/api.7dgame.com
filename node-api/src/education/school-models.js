@@ -1,13 +1,7 @@
-import { decoded, file, pick } from '../assets/models.js'
+import { decoded, pick } from '../assets/models.js'
 import { filterFields } from '../scenes/models.js'
-import { accountsById, byParent, relatedRows } from './relations.js'
+import { accountsById, byParent, extras, imagesById, lookup, nested, relatedRows } from './relations.js'
 
-const expand = query => String(query.expand || '').split(/\s*,\s*/)
-const extras = query => new Set(expand(query).map(path => path.split('.')[0]))
-const nested = (query, key) => ({
-  expand: expand(query).filter(path => path.startsWith(key + '.')).map(path => path.slice(key.length + 1)).join(','),
-})
-const lookup = (map, id) => id == null ? null : map.get(Number(id)) ?? null
 const principal = row => row.principal_id ?? row.principal
 
 async function linked(ctx, type, ids, query) {
@@ -76,8 +70,7 @@ export async function schoolPage(ctx, type, rows, query = ctx.query) {
     return filterFields(item, query)
   })
   if (keys.has('image')) {
-    const files = await relatedRows(ctx.db, 'SELECT * FROM file WHERE id IN (?)', rows.map(row => row.image_id))
-    const images = new Map(files.map(row => [row.id, file(ctx, row, nested(query, 'image'))]))
+    const images = await imagesById(ctx, rows, nested(query, 'image'))
     rows.forEach((row, i) => { results[i].image = lookup(images, row.image_id) })
   }
   if (type === 'edu-class') {

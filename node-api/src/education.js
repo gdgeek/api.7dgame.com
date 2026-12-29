@@ -2,10 +2,10 @@ import { isDeepStrictEqual } from 'node:util'
 import { containsPattern } from './sql-pattern.js'
 import { phpJson } from './format.js'
 import { principalColumn } from './database.js'
-import { fileById, decoded, pick } from './assets/models.js'
-import { roleNames } from './identity/common.js'
+import { decoded, pick } from './assets/models.js'
+import { groupPage } from './education/group-models.js'
 import { schoolPage } from './education/school-models.js'
-import { serialize, filterFields } from './scenes/models.js'
+import { serializePage, filterFields } from './scenes/models.js'
 import { create } from './scenes/writes.js'
 
 const models = {
@@ -17,41 +17,21 @@ const models = {
   'group-verse': { fields: ['group_id','verse_id'], required: ['verse_id','group_id'] },
 }
 const table = type => '`' + type.replace('-', '_') + '`'
-const expand = query => String(query.expand || '').split(/\s*,\s*/)
-const nested = (query, key) => ({ expand: expand(query).filter(k => k.startsWith(key + '.')).map(k => k.slice(key.length + 1)).join(',') })
 const child = (db, type, id) => id ? db.one('SELECT * FROM ' + table(type) + ' WHERE id=?', [id]) : null
-
-async function account(db, id, withRoles = false) {
-  const user = await db.one('SELECT username,nickname FROM user WHERE id=?', [id])
-  if (user && withRoles) user.roles = await roleNames(db,id)
-  return user
-}
 
 async function joined(ctx, row) {
   return +row.user_id === +ctx.user.id || !!await ctx.db.one('SELECT id FROM group_user WHERE group_id=? AND user_id=?',[row.id,ctx.user.id])
 }
 
-async function model(ctx, type, row, query = ctx.query) {
-  if (!row) return null
-  if (type.startsWith('edu-')) return (await schoolPage(ctx, type, [row], query))[0]
-  if (type === 'verse') return serialize(ctx, type, row, query)
-  const { db } = ctx
-  const extras = new Set(expand(query).map(s => s.split('.')[0]))
-  const many = async (childType, key, sql) => {
-    const values = await db.query(sql, [row.id])
-    return Promise.all(values.map(value => model(ctx, childType, value, nested(query,key))))
-  }
-  if (Object.hasOwn(row, 'info')) row.info = decoded(row.info)
-  const result = filterFields(row, query)
-  if (models[type].timestamps && extras.has('image')) result.image = await fileById(ctx,row.image_id,nested(query,'image'))
-  if (type === 'group') {
-    if (extras.has('user')) result.user = await account(db,row.user_id,true)
-    if (extras.has('joined')) result.joined = await joined(ctx,row)
-    if (extras.has('groupUsers')) result.groupUsers = await db.query('SELECT * FROM group_user WHERE group_id=?',[row.id])
-    if (extras.has('groupVerses')) result.groupVerses = await db.query('SELECT * FROM group_verse WHERE group_id=?',[row.id])
-    if (extras.has('verses')) result.verses = await many('verse','verses','SELECT v.* FROM verse v JOIN group_verse gv ON gv.verse_id=v.id WHERE gv.group_id=?')
-  }
-  return result
+async function project(ctx, type, rows) {
+  if (type === 'group') return groupPage(ctx, rows)
+  if (type === 'verse') return serializePage(ctx, type, rows, { detail:true })
+  if (type === 'group-verse') return rows.map(row => filterFields(row, ctx.query))
+  return schoolPage(ctx, type, rows)
+}
+
+async function model(ctx, type, row) {
+  return row ? (await project(ctx, type, [row]))[0] : null
 }
 
 async function list(ctx,type,action) {
@@ -98,7 +78,11 @@ async function list(ctx,type,action) {
     const key = order.replace(/^-/,'')
     const columns = ['id', ...(models[type]?.fields ?? ['name','author_id'])]
     if (models[type]?.timestamps || type === 'verse') columns.push('created_at','updated_at')
-    if (columns.includes(key)) suffix += ' ORDER BY ' + key + (order.startsWith('-') ? ' DESC' : ' ASC')
+    if (columns.includes(key)) {
+      // Different LIMIT offsets can otherwise skip rows tied on the sort key.
+      const direction = order.startsWith('-') ? ' DESC' : ' ASC'
+      suffix = ' ORDER BY ' + key + direction + (key === 'id' ? '' : ', id' + direction)
+    }
     const { n } = await db.one('SELECT COUNT(*) n' + sql,values)
     const { limit, offset } = ctx.paginate(n, 20, 50, type === 'edu-class' && action === 'index')
     suffix += ' LIMIT ? OFFSET ?'
@@ -106,8 +90,7 @@ async function list(ctx,type,action) {
   }
   const rows = await db.query('SELECT *' + sql + suffix,values)
   if (type === 'edu-student' && action === 'me') return model(ctx,type,rows[0])
-  if (type.startsWith('edu-')) return schoolPage(ctx, type, rows)
-  return Promise.all(rows.map(row => model(ctx,type,row)))
+  return project(ctx, type, rows)
 }
 
 async function find(ctx, type, id, lock = false) {
