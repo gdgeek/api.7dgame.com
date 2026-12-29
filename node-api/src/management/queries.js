@@ -1,6 +1,6 @@
 import { containsPattern } from '../sql-pattern.js'
 import { userOrder, userPage } from './user-list.js'
-import { isId, organizations, roleNames } from '../identity/common.js'
+import { isId, organizations, organizationsByUser, roleNames } from '../identity/common.js'
 import { userDetail } from '../identity/route-policy.js'
 import { integer, missing, string } from './contract.js'
 
@@ -23,20 +23,15 @@ export async function managed(db, user, roles) {
 async function managedPage(db, rows) {
   if (!rows.length) return []
   const ids = rows.map(row => row.id)
-  const users = new Map(rows.map(row => [String(row.id), managedProfile(row, [], [])]))
+  const rolesByUser = new Map(ids.map(id => [String(id), []]))
   const roles = await db.query(
     'SELECT a.user_id,a.item_name FROM auth_assignment a JOIN auth_item i ON i.name=a.item_name AND i.type=1 ' +
     'WHERE a.user_id IN (?) ORDER BY a.user_id,a.item_name', [ids.map(String)])
   // The legacy text column compares equal with trailing spaces. Only strip
   // that padding from SQL matches, never coerce a different ID such as '01'.
-  for (const { user_id, item_name } of roles) users.get(String(user_id).replace(/ +$/, ''))?.roles.push(item_name)
-  const memberships = await db.query(
-    'SELECT u.user_id,o.id,o.name,o.title FROM organization o JOIN user_organization u ON o.id=u.organization_id ' +
-    'WHERE u.user_id IN (?) ORDER BY u.user_id,o.title,o.id', [ids])
-  for (const { user_id, id, name, title } of memberships) {
-    users.get(String(user_id))?.organizations.push({ id, name, title })
-  }
-  return [...users.values()]
+  for (const { user_id, item_name } of roles) rolesByUser.get(String(user_id).replace(/ +$/, ''))?.push(item_name)
+  const memberships = await organizationsByUser(db, ids)
+  return rows.map(row => managedProfile(row, rolesByUser.get(String(row.id)), memberships.get(String(row.id))))
 }
 
 export async function users(ctx) {

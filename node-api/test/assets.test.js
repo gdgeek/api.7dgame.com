@@ -252,10 +252,13 @@ test('campus role matrix, organization boundaries, batch filtering and clear con
   const clear = routes['v1/plugin-campus/clear-content']
   ctx.db = { one: async sql => sql.includes('user_organization') ? null : {} }
   assert.equal((await preview(ctx)).message, '不能管理非本组织账号')
-  ctx.db.one = async sql => sql.includes('COUNT(') ? { verse_count: 1, resource_count: 2, meta_count: 3 } : {}
+  ctx.db.one = async () => ({})
   const users = [{ id: 4, username: 'student' }, { id: 5, username: 'manager' }, { id: 6, username: 'root' }]
   const roles = [{ user_id: '4', name: 'user' }, { user_id: '5', name: 'manager' }, { user_id: '6', name: 'root' }]
-  ctx.db.query = async sql => sql.includes('auth_assignment') ? roles : users
+  ctx.db.query = async sql => {
+    if (sql.includes('auth_assignment')) return roles
+    return sql.startsWith('SELECT DISTINCT') ? users : []
+  }
   const batch = (await preview(ctx)).data
   assert.equal(batch.user_count, 1)
   assert.equal(batch.targets[0].user_id, 4)
@@ -281,16 +284,18 @@ test('campus listing paginates manageable users and returns their primary role a
   const ctx = context({
     user: { id: 7, roles: ['admin'] }, query: { organization_id: 8, page: '2', 'per-page': '1' },
     db: {
-      one: async sql => sql.includes('COUNT(') ? counts : {},
+      one: async () => ({}),
       query: async sql => {
         if (sql.includes('auth_assignment')) return roles
-        return sql.startsWith('SELECT DISTINCT') ? users : [{ id: 8 }]
+        if (sql.startsWith('SELECT DISTINCT')) return users
+        if (sql.includes('FROM organization o')) return [{ user_id: 2, id: 8, name: 'school', title: 'School' }]
+        return Object.entries(counts).map(([metric, amount]) => ({ author_id: 2, metric, amount }))
       }
     }
   })
   assert.deepEqual(await routes['v1/plugin-campus/users'](ctx), {
     code: 0, message: 'ok', pagination: { total: 2, page: 2, pageSize: 1 },
-    data: [{ ...users[2], roles: ['user', 'manager'], primary_role: 'manager', organizations: [{ id: 8 }], content_counts: counts }]
+    data: [{ ...users[2], roles: ['user', 'manager'], primary_role: 'manager', organizations: [{ id: 8, name: 'school', title: 'School' }], content_counts: counts }]
   })
 })
 

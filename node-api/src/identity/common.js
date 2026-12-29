@@ -71,6 +71,18 @@ export async function deviceAssignmentsAllowed(db, id, { lock = false, roles = [
 export const organizations = (db, id) => db.query(
   'SELECT o.id,o.name,o.title FROM organization o JOIN user_organization u ON o.id=u.organization_id WHERE u.user_id=? ORDER BY o.title,o.id', [id])
 
+export async function organizationsByUser(db, ids) {
+  const memberships = new Map(ids.map(id => [String(id), []]))
+  if (!ids.length) return memberships
+  const rows = await db.query(
+    'SELECT u.user_id,o.id,o.name,o.title FROM organization o JOIN user_organization u ON o.id=u.organization_id ' +
+    'WHERE u.user_id IN (?) ORDER BY u.user_id,o.title,o.id', [ids])
+  for (const { user_id, id, name, title } of rows) {
+    memberships.get(String(user_id))?.push({ id, name, title })
+  }
+  return memberships
+}
+
 // Yii User::afterSave creates a missing profile even for partial updates.
 // user_info.user_id is not unique. Call after locking or updating the user
 // row in the same transaction to avoid duplicate profiles.

@@ -1,10 +1,11 @@
 import { containsPattern } from '../sql-pattern.js'
 import { requireCredentials } from '../identity/auth.js'
 import { forwardSharedWrite, sharedWrite } from '../identity/provider.js'
-import { hashPassword, now, organizations, passwordErrors, roleNames } from '../identity/common.js'
+import { hashPassword, now, passwordErrors, roleNames } from '../identity/common.js'
 import {
   canApplyCampusAction, canManageCampus, campusRole, isCampusId, parseCampusSelection, selectCampusTargets
 } from './campus-policy.js'
+import { campusPage, campusPreview } from './campus-read.js'
 import { assignResource, campusUpload } from './campus-upload.js'
 import { importScene, parseZip, validatePackage } from './packages.js'
 
@@ -39,33 +40,6 @@ async function members(ctx, orgId, search) {
     if (role) candidates.set(row.id, { user: { ...row, roles }, role })
   }
   return candidates
-}
-
-async function counts(db, userId) {
-  return db.one('SELECT (SELECT COUNT(*) FROM verse WHERE author_id=?) verse_count, ' +
-    '(SELECT COUNT(*) FROM resource WHERE author_id=?) resource_count, (SELECT COUNT(*) FROM meta WHERE author_id=?) meta_count',
-  [userId, userId, userId])
-}
-
-async function listing(ctx, users) {
-  const page = Math.max(1, parseInt(ctx.query.page ?? 1, 10) || 1)
-  const pageSize = Math.min(100, Math.max(1, parseInt(ctx.query.pageSize ?? ctx.query['per-page'] ?? 20, 10) || 1))
-  const list = [...users.values()].slice((page - 1) * pageSize, page * pageSize)
-  const rows = await Promise.all(list.map(async ({ user, role }) => ({
-    ...user, primary_role: role, organizations: await organizations(ctx.db, user.id),
-    content_counts: await counts(ctx.db, user.id)
-  })))
-  return { ...ok(rows), pagination: { total: users.size, page, pageSize } }
-}
-
-async function preview(ctx, users) {
-  const summary = { user_count: users.length, verse_count: 0, resource_count: 0, meta_count: 0, targets: [] }
-  for (const user of users) {
-    const amount = await counts(ctx.db, user.id)
-    for (const [key, value] of Object.entries(amount)) summary[key] += Number(value)
-    summary.targets.push({ user_id: user.id, username: user.username, ...amount })
-  }
-  return summary
 }
 
 async function clear(db, id) {
@@ -158,7 +132,11 @@ async function campus(ctx, action) {
       !await ctx.db.one('SELECT 1 FROM user_organization WHERE user_id=? AND organization_id=?', [ctx.user.id, orgId])) {
     return reject(ctx, 403, '不能管理非本组织账号')
   }
-  if (list) return listing(ctx, await members(ctx, orgId, String(ctx.query.search ?? '').trim()))
+  if (list) {
+    const candidates = await members(ctx, orgId, String(ctx.query.search ?? '').trim())
+    const { data, pagination } = await campusPage(ctx.db, ctx.query, candidates)
+    return { ...ok(data), pagination }
+  }
   const selection = parseCampusSelection(ctx.body.user_ids, ctx.body.operation_scope)
   if (selection.error) return reject(ctx, 422, selection.error)
   const { batch } = selection
@@ -166,7 +144,7 @@ async function campus(ctx, action) {
   if (deniedId !== undefined) return reject(ctx, 403, '存在不可管理的目标账号', { user_id: deniedId })
   if (!targets.length) return reject(ctx, 422, batch ? '统一操作没有可操作的普通用户' : '没有可操作的目标账号', null, 4221)
   const skips = { skipped_count: skipped.length, skipped_targets: skipped }
-  if (action === 'clear-content-preview') return ok({ ...await preview(ctx, targets), ...skips })
+  if (action === 'clear-content-preview') return ok({ ...await campusPreview(ctx.db, targets), ...skips })
   if (action === 'clear-content' && ctx.body.confirm !== true) return reject(ctx, 422, '清空资源和场景必须传入 confirm=true')
   if (action === 'password' && !ctx.body.password) return reject(ctx, 422, 'password 不能为空')
   // Keep the caller's original batch scope and IDs. Identity checks membership
