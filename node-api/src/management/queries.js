@@ -1,3 +1,4 @@
+import { containsPattern } from '../sql-pattern.js'
 import { userOrder, userPage } from './user-list.js'
 import { isId, organizations, roleNames } from '../identity/common.js'
 import { userDetail } from '../identity/route-policy.js'
@@ -47,7 +48,7 @@ export async function users(ctx) {
   const conditions = []
   const values = []
   if (string(query.search)) {
-    const value = '%' + query.search.replace(/[\\_%]/g, '\\$&') + '%'
+    const value = containsPattern(query.search)
     conditions.push('(u.username LIKE ? OR u.email LIKE ?)')
     values.push(value, value)
   }

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
+import { containsPattern } from './sql-pattern.js'
 import { phpJson } from './format.js'
 import { principalColumn } from './database.js'
 import { fileById, decoded, pick } from './assets/models.js'
@@ -18,7 +19,6 @@ const table = type => '`' + type.replace('-', '_') + '`'
 const expand = query => String(query.expand || '').split(/\s*,\s*/)
 const nested = (query, key) => ({ expand: expand(query).filter(k => k.startsWith(key + '.')).map(k => k.slice(key.length + 1)).join(',') })
 const child = (db, type, id) => id ? db.one('SELECT * FROM ' + table(type) + ' WHERE id=?', [id]) : null
-const like = s => '%' + String(s).replace(/[\\%_]/g, '\\$&') + '%'
 
 async function account(db, id, withRoles = false) {
   const user = await db.one('SELECT username,nickname FROM user WHERE id=?', [id])
@@ -95,21 +95,21 @@ async function list(ctx,type,action) {
     }
     if (action === 'index') {
       for (const field of ['id','image_id']) if (query[field]) add(field + '=?',query[field])
-      for (const field of ['info','name']) if (query[field]) add(field + ' LIKE ?',like(query[field]))
+      for (const field of ['info','name']) if (query[field]) add(field + ' LIKE ?',containsPattern(query[field]))
     }
   } else if (action === 'principal') {
     add((await principalColumn(db)) + '=?',user.id)
-    if (query.search) add('name LIKE ?',like(query.search))
+    if (query.search) add('name LIKE ?',containsPattern(query.search))
     sort = '-created_at'
   } else if (action === 'get-groups') {
     add('id IN (SELECT group_id FROM edu_class_group WHERE class_id=?)',params.id)
     const filter = query.GroupSearch || {}
     for (const field of ['id','user_id','image_id','created_at','updated_at']) if (filter[field]) add(field + '=?',filter[field])
-    for (const field of ['name','description','info']) if (filter[field]) add(field + ' LIKE ?',like(filter[field]))
+    for (const field of ['name','description','info']) if (filter[field]) add(field + ' LIKE ?',containsPattern(filter[field]))
   } else if (action === 'get-verses') {
     add('id IN (SELECT verse_id FROM group_verse WHERE group_id=?)',params.id)
     const filter = query.VerseSearch || {}
-    for (const field of ['name','info','data']) if (filter[field]) add(field + ' LIKE ?',like(filter[field]))
+    for (const field of ['name','info','data']) if (filter[field]) add(field + ' LIKE ?',containsPattern(filter[field]))
     sort = '-id'
   } else if (action === 'me') add('user_id=?',user.id)
   const sql = ' FROM ' + table(type) + (conditions.length ? ' WHERE ' + conditions.join(' AND ') : '')

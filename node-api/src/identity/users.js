@@ -1,3 +1,4 @@
+import { containsPattern } from '../sql-pattern.js'
 import { error } from '../http.js'
 import { file, fileById } from '../assets/models.js'
 import { accessToken, revokeUserSessions } from './auth.js'
@@ -191,7 +192,7 @@ async function people(ctx) {
   for (const name of ['username', 'nickname', 'email']) {
     if (typeof search[name] === 'string' && search[name]) {
       filters.push(name + ' LIKE ?')
-      params.push('%' + search[name].replace(/[\\_%]/g, '\\$&') + '%')
+      params.push(containsPattern(search[name]))
     }
   }
   const where = filters.length ? ' WHERE ' + filters.join(' AND ') : ''

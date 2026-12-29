@@ -1,7 +1,7 @@
+import { containsPattern } from '../sql-pattern.js'
 import { filterFields, organizationReader, publicScene, serialize, serializePage, sharedOrganization, viewable } from './models.js'
 
 const empty = v => v == null || (typeof v === 'string' && !v.trim())
-const like = value => '%' + String(value).replace(/[\\_%]/g, '\\$&') + '%'
 
 export function positive(ctx, value, name, max = Number.MAX_SAFE_INTEGER) {
   if (!['string', 'number'].includes(typeof value) || !/^[1-9]\d*$/.test(value) || Number(value) > max) {
@@ -66,7 +66,7 @@ function search(ctx, type, strict, add) {
     add(`${type}.\`${key}\`=?`, filters[key])
   }
   for (const key of partial) {
-    if (!empty(filters[key])) add(`${type}.\`${key}\` LIKE ?`, like(filters[key]))
+    if (!empty(filters[key])) add(`${type}.\`${key}\` LIKE ?`, containsPattern(filters[key]))
   }
 }
 
@@ -114,7 +114,7 @@ export async function list(ctx, type, scope = 'index') {
       if ('authorId' in q) add('verse.author_id=?', positive(ctx, q.authorId, 'authorId'))
       if ('authorSearch' in q) {
         const author = text(ctx, q.authorSearch, 'authorSearch', 255)
-        if (author) add('EXISTS (SELECT 1 FROM user u WHERE u.id=verse.author_id AND (u.username LIKE ? OR u.nickname LIKE ?))', like(author), like(author))
+        if (author) add('EXISTS (SELECT 1 FROM user u WHERE u.id=verse.author_id AND (u.username LIKE ? OR u.nickname LIKE ?))', containsPattern(author), containsPattern(author))
       }
     }
     if (!detail || action === 'by-property') {

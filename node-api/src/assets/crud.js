@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import mime from 'mime-types'
+import { containsPattern } from '../sql-pattern.js'
 import { throttle } from '../identity/common.js'
 import { serialize, syncMetaResources } from '../scenes/models.js'
 import { decoded as decodePhp } from '../scenes/canonical.js'
@@ -79,7 +80,7 @@ async function listing(ctx, model) {
       if (!scalar(value) || value === '') continue
       const like = model.like.includes(field)
       where.push(quote(field) + (like ? ' LIKE ?' : '=?'))
-      args.push(like ? '%' + String(value).replace(/[\\%_]/g, '\\$&') + '%' : value)
+      args.push(like ? containsPattern(value) : value)
     }
   }
   const order = []

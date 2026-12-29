@@ -1,3 +1,4 @@
+import { containsPattern } from '../sql-pattern.js'
 import { requireCredentials } from '../identity/auth.js'
 import { forwardSharedWrite, sharedWrite } from '../identity/provider.js'
 import { hashPassword, now, organizations, passwordErrors, roleNames } from '../identity/common.js'
@@ -22,7 +23,7 @@ async function members(ctx, orgId, search) {
     'JOIN user_organization o ON o.user_id=u.id WHERE o.organization_id=? AND u.id<>?'
   if (search) {
     sql += ' AND (u.username LIKE ? OR u.nickname LIKE ? OR u.email LIKE ?)'
-    args.push(...Array(3).fill('%' + search.replace(/[\\%_]/g, '\\$&') + '%'))
+    args.push(...Array(3).fill(containsPattern(search)))
   }
   const users = await ctx.db.query(sql + ' ORDER BY u.username,u.id', args)
   const candidates = new Map()

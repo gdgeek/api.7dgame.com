@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { stat, readFile } from 'node:fs/promises'
+import { containsPattern } from '../sql-pattern.js'
 import { decoded } from './models.js'
 import { requireManagement, subtitlesEnabled } from './access.js'
 import { downloadRange, storagePath, storageUrl } from './storage.js'
@@ -148,7 +149,7 @@ async function listing(ctx) {
   const search = String(ctx.query.search ?? '').trim()
   const where = " FROM resource WHERE type='subtitle' AND author_id=?" + (search ? ' AND name LIKE ?' : '')
   const args = [ctx.user.id]
-  if (search) args.push('%' + search.replace(/[\\%_]/g, '\\$&') + '%')
+  if (search) args.push(containsPattern(search))
   const { total } = await ctx.db.one('SELECT COUNT(*) AS total' + where, args)
   const rows = await ctx.db.query('SELECT *' + where + ' ORDER BY id DESC LIMIT 20 OFFSET ?', [...args, (page - 1) * 20])
   return { items: rows.map(summary), total: Number(total) }

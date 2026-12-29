@@ -92,3 +92,14 @@ test('no related reads when users disappear after the count, and no partial resp
   }
   await assert.rejects(users(ctx), /membership unavailable/)
 })
+
+test('managed user search binds literal fragments for both count and page reads', async () => {
+  for (const [search, pattern] of [
+    ['student_1', '%student\\_1%'], ['50%', '%50\\%%'], ['room\\north', '%room\\\\north%'],
+    [' a%b_c\\d ', '% a\\%b\\_c\\\\d %'], ["O'Reilly", "%O'Reilly%"], ['0', '%0%'],
+  ]) {
+    const { calls } = await list({ search })
+    assert.deepEqual(calls[0].values, [pattern, pattern])
+    assert.deepEqual(calls[1].values, [pattern, pattern, 20, 0])
+  }
+})

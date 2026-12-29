@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { Agent } from 'undici'
+import { containsPattern } from './sql-pattern.js'
 import { deviceAssignmentsAllowed, digest, secretMatches, roleNames, isId } from './identity/common.js'
 import { error } from './http.js'
 
@@ -153,7 +154,7 @@ async function listing({ db, query }, accounts) {
   if (q) {
     const fields = accounts ? ['u.username', 'u.nickname'] : ['sn.sn_tail','u.username','u.nickname','sn.device_uuid']
     where.push('(' + fields.map(f => f + ' LIKE ?').join(' OR ') + ')')
-    params.push(...fields.map(() => '%' + q.replace(/[\\%_]/g, '\\$&') + '%'))
+    params.push(...Array(fields.length).fill(containsPattern(q)))
   }
   if (!accounts && query.user_id) {
     where.push('COALESCE(sn.user_id,sn.original_user_id)=?')
