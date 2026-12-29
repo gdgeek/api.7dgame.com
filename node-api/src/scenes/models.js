@@ -1,3 +1,4 @@
+import { codeRow, codesById } from './codes.js'
 import { metaResources, verseMetaLinks } from './meta-relations.js'
 import { spacesByVerse } from './space-relations.js'
 import { metasByVerse, resourcesByVerse } from './verse-contents.js'
@@ -7,6 +8,7 @@ import { decoded, revision } from './canonical.js'
 import { tagRelations } from './tag-relations.js'
 import { file, space } from '../assets/models.js'
 
+export { codeRow }
 export { verseResources } from './verse-contents.js'
 
 export const publicScene = `EXISTS (SELECT 1 FROM verse_property vp
@@ -57,16 +59,6 @@ export async function viewable(ctx, row, edit, visibility) {
   if ((visibility ?? await isPublic(ctx, row)) || (edit ?? await editable(ctx, 'verse', row))) return true
   return await organizationReader(ctx) && Boolean(await ctx.db.one(
     sharedOrganization + ' AND scene_member.user_id=? LIMIT 1', [ctx.user.id, row.author_id]))
-}
-
-export async function codeRow(ctx, type, id) {
-  const code = await ctx.db.one(`SELECT * FROM ${type}_code WHERE ${type}_id=?`, [id])
-  if (!code) return null
-  if (code.lua == null && code.js == null && code.code_id) {
-    const legacy = await ctx.db.one('SELECT lua,js FROM code WHERE id=?', [code.code_id])
-    if (legacy) Object.assign(code, legacy)
-  }
-  return code
 }
 
 function split(value) {
@@ -123,14 +115,7 @@ export async function serializePage(ctx, type, rows, { query = ctx.query, detail
   const extra = topLevel(query.expand)
   const includes = key => !fields || fields.has(key)
   if (includes('serverRevision') || extra.some(k => ['verseCode','metaCode','lua','js','code','blockly'].includes(k))) {
-    const codeRows = await db.query(`SELECT * FROM ${type}_code WHERE ${type}_id IN (?)`, [ids])
-    const old = codeRows.filter(c => c.lua == null && c.js == null && c.code_id)
-    if (old.length) {
-      const scripts = await db.query('SELECT id,lua,js FROM code WHERE id IN (?)', [old.map(row => row.code_id)])
-      const legacy = new Map(scripts.map(({ id, lua, js }) => [id, { lua, js }]))
-      for (const row of old) Object.assign(row, legacy.get(row.code_id))
-    }
-    cache.codes = new Map(codeRows.map(row => [row[type + '_id'], row]))
+    cache.codes = await codesById(db, type, ids)
   }
   if (type === 'verse') {
     cache.editable = await editableVerseIds(ctx, rows, { groups:includes('editable') || includes('viewable') })

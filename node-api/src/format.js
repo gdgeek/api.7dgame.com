@@ -25,6 +25,7 @@ export function negotiate(ctx) {
 
 function element(key, value) {
   const tag = /^[\p{L}_][\p{L}\p{N}._-]*$/u.test(key) ? key : 'item'
+  if (JSON.isRawJSON(value)) value = value.rawJSON
   if (value !== null && typeof value === 'object') {
     const children = Object.entries(value).map(([k, v]) => element(k, v)).join('')
     return children ? '<' + tag + '>' + children + '</' + tag + '>' : '<' + tag + '/>'

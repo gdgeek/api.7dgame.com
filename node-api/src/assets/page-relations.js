@@ -2,8 +2,17 @@ import { definedRolesByUser } from '../identity/role-queries.js'
 import { format } from './models.js'
 
 async function byId(db, sql, ids) {
-  const rows = ids.size ? await db.query(sql, [[...ids]]) : []
-  return new Map(rows.map(row => [row.id, row]))
+  const keys = [...ids]
+  const result = new Map()
+  for (let start = 0; start < keys.length; start += 200) {
+    const rows = await db.query(sql, [keys.slice(start, start + 200)])
+    for (const row of rows) result.set(row.id, row)
+  }
+  return result
+}
+
+export function filesById(db, ids) {
+  return byId(db, 'SELECT * FROM file WHERE id IN (?)', ids)
 }
 
 async function authorsById(db, ids, roleIds) {
@@ -53,7 +62,7 @@ export async function pageRelations(db, table, rows, query) {
       collectResources(resources.values(), format(f.child('resource')))
     }
   }
-  const files = await byId(db, 'SELECT * FROM file WHERE id IN (?)', fileIds)
+  const files = await filesById(db, fileIds)
   const authors = await authorsById(db, userIds, roleIds)
   return { files, authors, resources }
 }

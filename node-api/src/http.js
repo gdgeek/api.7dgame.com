@@ -1,3 +1,4 @@
+import { parseIntegerJson } from './json-integers.js'
 import { xml } from './format.js'
 import { STATUS_CODES } from 'node:http'
 import { isIP } from 'node:net'
@@ -203,7 +204,8 @@ export async function readBody(ctx) {
   ctx.rawBody = Buffer.concat(chunks)
   if (control || !length) return
   if (type === 'application/json') {
-    try { ctx.body = JSON.parse(ctx.rawBody.toString()) ?? {} }
+    const parseBody = ctx.route === 'v1/scene-package/import' ? parseIntegerJson : JSON.parse
+    try { ctx.body = parseBody(ctx.rawBody.toString()) ?? {} }
     catch { error(400, 'Invalid JSON data in request body: Syntax error.') }
   } else if (type === 'application/x-www-form-urlencoded') ctx.body = parse(ctx.rawBody.toString())
 }

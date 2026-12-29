@@ -1,3 +1,4 @@
+import { stringifyIntegerJson } from '../json-integers.js'
 import { phpJson } from '../format.js'
 import { decoded } from '../scenes/canonical.js'
 
@@ -47,7 +48,7 @@ export function initializationProblem(type, info) {
 export function initialize(values, previous) {
   const type = Object.hasOwn(values, 'type') ? values.type : previous?.type
   if (values.info && typeof values.info === 'object') {
-    values.info = decoded(JSON.stringify(values.info), true)
+    values.info = decoded(stringifyIntegerJson(values.info), true)
   }
   if (!measuredTypes.has(kind(type))) return
   if (previous && !Object.hasOwn(values, 'info')) {

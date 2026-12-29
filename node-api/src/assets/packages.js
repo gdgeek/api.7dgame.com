@@ -4,8 +4,12 @@ import { crc32, inflateRaw } from 'node:zlib'
 import { promisify } from 'node:util'
 import AdmZip from 'adm-zip'
 import { deflateRaw } from 'pako'
-import { codeRow, syncMetaResources, syncVerseMetas, verseResources, viewable } from '../scenes/models.js'
-import { decoded, fileById, pick } from './models.js'
+import { codeRow, codesById } from '../scenes/codes.js'
+import { filesById } from './page-relations.js'
+import { syncMetaResources, syncVerseMetas, verseResources, viewable } from '../scenes/models.js'
+import { decoded } from '../scenes/canonical.js'
+import { parseIntegerJson, stringifyIntegerJson } from '../json-integers.js'
+import { file, pick } from './models.js'
 import { initialize } from './initialization.js'
 import { placementErrors } from '../scenes/dependencies.js'
 import { fillFileAttributes } from './crud.js'
@@ -16,12 +20,32 @@ import { downloadRange } from './storage.js'
 const version = 1
 const maxSceneSize = 64 * 1024 * 1024
 const inflate = promisify(inflateRaw)
-const json = value => value == null ? null : JSON.stringify(value)
+const json = value => value == null ? null : stringifyIntegerJson(value)
 const mapResult = map => map.size ? Object.fromEntries(map) : []
 
-async function code(ctx, type, row) {
-  const result = await codeRow(ctx, type, row.id)
-  return result ? pick(result, ['blockly', 'lua', 'js']) : null
+function code(row) {
+  return row ? pick(row, ['blockly', 'lua', 'js']) : null
+}
+
+function resourcesByMeta(metas, resources, links) {
+  const byId = new Map(resources.map(r => [r.id, r]))
+  const grouped = new Map(metas.map(m => [m.id, []]))
+  for (const { meta_id, resource_id } of links) {
+    const resource = byId.get(resource_id)
+    if (resource) grouped.get(meta_id)?.push(resource)
+  }
+  return grouped
+}
+
+function packageFiles(db, scene, metas, resources) {
+  const fileIds = new Set()
+  if (scene.image_id) fileIds.add(scene.image_id)
+  for (const meta of metas) if (meta.image_id) fileIds.add(meta.image_id)
+  for (const asset of resources) {
+    if (asset.file_id) fileIds.add(asset.file_id)
+    if (asset.image_id) fileIds.add(asset.image_id)
+  }
+  return filesById(db, fileIds)
 }
 
 export async function exportScene(ctx) {
@@ -29,33 +53,31 @@ export async function exportScene(ctx) {
   const row = await db.one('SELECT * FROM verse WHERE id=?', [id])
   if (!row) ctx.error(404, 'Verse not found')
   if (!await viewable(ctx, row)) ctx.error(403, 'You are not authorized to access this verse')
+  const list = await db.query('SELECT * FROM meta WHERE id IN (SELECT meta_id FROM verse_meta WHERE verse_id=?)', [id])
+  const metaIds = list.map(m => m.id)
+  const metaResourceLinks = metaIds.length ? await db.query(
+    'SELECT meta_id,resource_id FROM meta_resource WHERE meta_id IN (?)', [metaIds]) : []
+  const assets = await db.query(verseResources, [id])
+  const files = await packageFiles(db, row, list, assets)
+  const projectFile = id => file(ctx, files.get(id))
   const verse = {
     ...pick(row, ['id', 'author_id', 'name', 'description']),
     info: decoded(row.info), data: decoded(row.data), uuid: row.uuid, version, verseRelease: null,
-    image: await fileById(ctx, row.image_id), verseCode: await code(ctx, 'verse', row)
+    image: projectFile(row.image_id), verseCode: code(await codeRow(ctx, 'verse', row.id))
   }
-  const list = await db.query('SELECT * FROM meta WHERE id IN (SELECT meta_id FROM verse_meta WHERE verse_id=?)', [id])
-  const metaResourceLinks = list.length ? await db.query(
-    'SELECT meta_id,resource_id FROM meta_resource WHERE meta_id IN (?)', [list.map(m => m.id)]) : []
-  const resources = []
-  for (const resource of await db.query(verseResources, [id])) {
-    resources.push({
-      ...pick(resource, ['id', 'uuid', 'name', 'type']),
-      info: decoded(resource.info), created_at: resource.created_at,
-      file: await fileById(ctx, resource.file_id), image: await fileById(ctx, resource.image_id)
-    })
-  }
-  const byId = new Map(resources.map(r => [r.id, r]))
-  const metas = []
-  for (const meta of list) {
-    metas.push({
-      ...pick(meta, ['id', 'author_id', 'uuid', 'title']),
-      data: decoded(meta.data), events: decoded(meta.events), image_id: meta.image_id,
-      image: await fileById(ctx, meta.image_id), prefab: meta.prefab,
-      resources: metaResourceLinks.filter(link => link.meta_id === meta.id).map(link => byId.get(link.resource_id)).filter(Boolean),
-      editable: +meta.author_id === +ctx.user.id, viewable: Boolean(ctx.user), metaCode: await code(ctx, 'meta', meta)
-    })
-  }
+  const resources = assets.map(resource => ({
+    ...pick(resource, ['id', 'uuid', 'name', 'type']),
+    info: decoded(resource.info), created_at: resource.created_at,
+    file: projectFile(resource.file_id), image: projectFile(resource.image_id)
+  }))
+  const grouped = resourcesByMeta(list, resources, metaResourceLinks)
+  const scripts = await codesById(db, 'meta', metaIds)
+  const metas = list.map(meta => ({
+    ...pick(meta, ['id', 'author_id', 'uuid', 'title']),
+    data: decoded(meta.data), events: decoded(meta.events), image_id: meta.image_id,
+    image: projectFile(meta.image_id), prefab: meta.prefab, resources: grouped.get(meta.id),
+    editable: +meta.author_id === +ctx.user.id, viewable: Boolean(ctx.user), metaCode: code(scripts.get(meta.id))
+  }))
   return { verse, metas, resources, metaResourceLinks }
 }
 
@@ -110,7 +132,7 @@ export async function parseZip(ctx) {
   } catch { ctx.error(400, 'Invalid ZIP file') }
   if (payload.length !== size || crc32(payload) !== crc) ctx.error(400, 'Invalid ZIP file')
   try {
-    const output = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload))
+    const output = parseIntegerJson(new TextDecoder('utf-8', { fatal: true }).decode(payload))
     if (output != null) return output
   } catch { /* report the same message for malformed UTF-8 or JSON */ }
   ctx.error(400, 'Invalid JSON in scene.json')
@@ -193,16 +215,20 @@ export function importName(value, timestamp = '') {
 // IdRemapper treats numeric strings and UUIDs as eligible only for meta_id.
 // A string-valued resource may be a URL or an external key and is left intact.
 export function remap(input, resources, metas) {
-  const parsed = decoded(input)
+  let parsed = input
+  if (typeof input === 'string') {
+    try { parsed = parseIntegerJson(input) } catch { return input }
+  }
   if (!parsed || typeof parsed !== 'object') return input
   const result = structuredClone(parsed)
   const queue = [result]
   while (queue.length) {
     const current = queue.pop()
     for (const [key, value] of Object.entries(current)) {
+      const numeric = typeof value === 'bigint' || Number.isInteger(value)
       if (value && typeof value === 'object') queue.push(value)
-      else if (key === 'resource' && Number.isInteger(value)) current[key] = resources.get(String(value)) ?? value
-      else if (key === 'meta_id' && metas && (Number.isInteger(value) || typeof value === 'string')) {
+      else if (key === 'resource' && numeric) current[key] = resources.get(String(value)) ?? value
+      else if (key === 'meta_id' && metas && (numeric || typeof value === 'string')) {
         current[key] = metas.get(String(value)) ?? value
       }
     }

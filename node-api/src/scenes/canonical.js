@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { exactInteger } from '../json-integers.js'
 
 export const validUuid = value => typeof value === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value)
 export const digest = value => 'sha256:' + createHash('sha256').update(value).digest('hex')
@@ -32,12 +33,7 @@ export function decoded(value, associate = false, keepNumbers = false) {
     return JSON.parse(value, (key, v, context) => {
       if (typeof v === 'number') {
         const { source } = context
-        // Keep PHP's 64-bit integer literals exact across reads, saves and snapshots.
-        // Never wrap ordinary numbers used by validation and database bindings.
-        if (!Number.isSafeInteger(v) && source.length <= 20 && !/[.eE]/.test(source)) {
-          const n = BigInt(source)
-          if (n >= -9223372036854775808n && n <= 9223372036854775807n) return JSON.rawJSON(source)
-        }
+        if (exactInteger(v, source) !== undefined) return JSON.rawJSON(source)
         return keepNumbers ? phpNumber(v, source) : v
       }
       return associate ? assocValue(v) : v
