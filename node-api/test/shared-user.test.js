@@ -232,6 +232,19 @@ test('no local retry after shared errors, redirect, malformed reply or outage', 
   assert.equal(ctx.db.transaction.mock.callCount(), 0)
 })
 
+test('campus password delegation keeps the original IDs and scope for independent rechecking', async t => {
+  const { ctx, call, requests } = fixture(t)
+  ctx.db.one = async () => ({ id: 1 })
+  ctx.db.query = async sql => sql.includes('auth_assignment')
+    ? [{ user_id: 23, name: 'user' }, { user_id: 24, name: 'manager' }]
+    : [{ id: 23 }, { id: 24 }]
+  const body = { organization_id: 1, user_ids: '24,23,23', operation_scope: ' BULK ', password: 'test-only' }
+  await call('POST', '/v1/plugin-campus/users/password', { ...body })
+  assert.deepEqual(requests[0].body.body, body)
+  assert.equal(requests.length, 1)
+  assert.equal(ctx.db.transaction.mock.callCount(), 0)
+})
+
 test('local route, named permission, device and campus scope checks precede delegation', async t => {
   const { ctx, call, requests } = fixture(t, 'access')
   ctx.env.ENABLE_LEGACY_PERSON_CREATE = '1'

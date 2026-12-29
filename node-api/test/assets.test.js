@@ -271,6 +271,79 @@ test('campus role matrix, organization boundaries, batch filtering and clear con
   assert.equal((await preview(ctx)).data.targets[0].user_id, 5)
 })
 
+test('campus listing paginates manageable users and returns their primary role and full role list', async () => {
+  const users = [{ id: 1, username: 'A' }, { id: 3, username: 'B' }, { id: 2, username: 'C' }]
+  const roles = [
+    { user_id: 1, name: 'root' }, { user_id: 3, name: 'user' },
+    { user_id: 2, name: 'user' }, { user_id: 2, name: 'manager' }
+  ]
+  const counts = { verse_count: 1, resource_count: 2, meta_count: 3 }
+  const ctx = context({
+    user: { id: 7, roles: ['admin'] }, query: { organization_id: 8, page: '2', 'per-page': '1' },
+    db: {
+      one: async sql => sql.includes('COUNT(') ? counts : {},
+      query: async sql => {
+        if (sql.includes('auth_assignment')) return roles
+        return sql.startsWith('SELECT DISTINCT') ? users : [{ id: 8 }]
+      }
+    }
+  })
+  assert.deepEqual(await routes['v1/plugin-campus/users'](ctx), {
+    code: 0, message: 'ok', pagination: { total: 2, page: 2, pageSize: 1 },
+    data: [{ ...users[2], roles: ['user', 'manager'], primary_role: 'manager', organizations: [{ id: 8 }], content_counts: counts }]
+  })
+})
+
+test('campus selection rejects an absent target before validating confirmation or writing', async () => {
+  const statuses = []
+  const ctx = context({
+    user: { id: 7, roles: ['root'] }, status: value => statuses.push(value),
+    body: { organization_id: '02', user_ids: '4,3,9' },
+    db: {
+      one: async () => ({}),
+      query: async sql => sql.includes('auth_assignment') ? [{ user_id: 4, name: 'manager' }] : [{ id: 4 }]
+    }
+  })
+  const clear = routes['v1/plugin-campus/clear-content']
+  assert.deepEqual(await clear(ctx), { code: 2003, message: '存在不可管理的目标账号', data: { user_id: 3 } })
+  Object.assign(ctx.body, { user_ids: ['04', 4], operation_scope: ' BULK ' })
+  assert.deepEqual(await clear(ctx), { code: 4221, message: '统一操作没有可操作的普通用户' })
+  assert.deepEqual(statuses, [403, 422])
+})
+
+test('campus batch rechecks the actor and target roles inside each account transaction', async () => {
+  const ctx = context({
+    user: { id: 7, roles: ['admin'] }, body: { organization_id: 2, user_ids: [4, 5], confirm: true }
+  })
+  const users = [{ id: 4, username: 'alice' }, { id: 5, username: 'bob' }]
+  const locked = []
+  const reads = []
+  ctx.db = {
+    one: async () => ({}),
+    query: async sql => sql.includes('auth_assignment') ? users.map(({ id }) => ({ user_id: id, name: 'user' })) : users,
+    transaction: async run => {
+      let target
+      return run({
+        one: async (sql, [id]) => {
+          target = id
+          locked.push([id, sql.endsWith('FOR UPDATE')])
+          return { id }
+        },
+        query: async (sql, [id]) => {
+          reads.push(id)
+          // The first target was promoted. The actor lost their role before the second update.
+          return [{ item_name: target === 4 ? (id === '7' ? 'admin' : 'manager') : 'user' }]
+        }
+      })
+    }
+  }
+  const { data } = await routes['v1/plugin-campus/clear-content'](ctx)
+  assert.deepEqual(locked, [[4, true], [5, true]])
+  assert.deepEqual(reads, ['4', '7', '5', '7'])
+  assert.deepEqual(data.results, users.map(({ id, username }) =>
+    ({ user_id: id, username, success: false, message: '清空失败', error: '清空失败' })))
+})
+
 test('campus upload enforces metadata and actual picture contents before writing', async t => {
   const { campusUpload } = await import('../src/assets/campus-upload.js')
   const md5 = 'a'.repeat(32)

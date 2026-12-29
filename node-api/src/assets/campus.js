@@ -1,36 +1,19 @@
 import { requireCredentials } from '../identity/auth.js'
 import { forwardSharedWrite, sharedWrite } from '../identity/provider.js'
 import { hashPassword, now, organizations, passwordErrors, roleNames } from '../identity/common.js'
+import {
+  canApplyCampusAction, canManageCampus, campusRole, isCampusId, parseCampusSelection, selectCampusTargets
+} from './campus-policy.js'
 import { assignResource, campusUpload } from './campus-upload.js'
 import { importScene, parseZip, validatePackage } from './packages.js'
 
-const privileged = ['root', 'admin', 'manager']
-const highest = roles => privileged.find(r => roles.includes(r)) || 'user'
-const positive = value => ['number', 'string'].includes(typeof value) && /^\d+$/.test(value) &&
-  Number.isSafeInteger(+value) && +value > 0
+export { manageable } from './campus-policy.js'
+
 const ok = data => ({ code: 0, message: 'ok', data })
 
 function reject(ctx, status, message, data, code = status === 403 ? 2003 : 4220) {
   ctx.status(status)
   return { code, message, ...(data && { data }) }
-}
-
-function ids(input) {
-  if (input == null || (typeof input === 'string' && !input.trim())) return []
-  if (typeof input === 'string') {
-    const raw = input.trim()
-    let parsed
-    try { parsed = JSON.parse(raw) } catch { /* also accept comma-separated IDs */ }
-    input = Array.isArray(parsed) ? parsed : raw.split(',')
-  }
-  return input
-}
-
-export function manageable(actor, target) {
-  if (target.includes('root')) return false
-  if (actor.includes('root')) return ['admin', 'manager', 'user'].some(role => target.includes(role))
-  return (actor.includes('admin') || actor.includes('manager')) && !target.includes('admin') &&
-    (target.includes('manager') || target.includes('user'))
 }
 
 async function members(ctx, orgId, search) {
@@ -42,13 +25,19 @@ async function members(ctx, orgId, search) {
     args.push(...Array(3).fill('%' + search.replace(/[\\%_]/g, '\\$&') + '%'))
   }
   const users = await ctx.db.query(sql + ' ORDER BY u.username,u.id', args)
-  if (!users.length) return []
+  const candidates = new Map()
+  if (!users.length) return candidates
   const assignments = await ctx.db.query(
     'SELECT a.user_id,i.name FROM auth_assignment a JOIN auth_item i ON i.name=a.item_name AND i.type=1 WHERE a.user_id IN (?)',
     [users.map(user => String(user.id))])
   const roleMap = new Map(users.map(user => [user.id, []]))
   for (const role of assignments) roleMap.get(+role.user_id)?.push(role.name)
-  return users.map(user => ({ ...user, roles: roleMap.get(user.id) })).filter(user => manageable(ctx.user.roles, user.roles))
+  for (const row of users) {
+    const roles = roleMap.get(row.id)
+    const role = campusRole(ctx.user.roles, roles)
+    if (role) candidates.set(row.id, { user: { ...row, roles }, role })
+  }
+  return candidates
 }
 
 async function counts(db, userId) {
@@ -60,12 +49,12 @@ async function counts(db, userId) {
 async function listing(ctx, users) {
   const page = Math.max(1, parseInt(ctx.query.page ?? 1, 10) || 1)
   const pageSize = Math.min(100, Math.max(1, parseInt(ctx.query.pageSize ?? ctx.query['per-page'] ?? 20, 10) || 1))
-  const list = users.slice((page - 1) * pageSize, page * pageSize)
-  const rows = await Promise.all(list.map(async user => ({
-    ...user, primary_role: highest(user.roles), organizations: await organizations(ctx.db, user.id),
+  const list = [...users.values()].slice((page - 1) * pageSize, page * pageSize)
+  const rows = await Promise.all(list.map(async ({ user, role }) => ({
+    ...user, primary_role: role, organizations: await organizations(ctx.db, user.id),
     content_counts: await counts(ctx.db, user.id)
   })))
-  return { ...ok(rows), pagination: { total: users.length, page, pageSize } }
+  return { ...ok(rows), pagination: { total: users.size, page, pageSize } }
 }
 
 async function preview(ctx, users) {
@@ -131,7 +120,7 @@ async function apply(ctx, action, target, orgId, batch, prepared) {
       if (!user) throw new Error('Account changed')
       const roles = await roleNames(db, user_id)
       const actorRoles = await roleNames(db, ctx.user.id)
-      if (!manageable(actorRoles, roles) || (batch && highest(roles) !== 'user')) throw new Error('Role changed')
+      if (!canApplyCampusAction(campusRole(actorRoles, roles), batch)) throw new Error('Role changed')
       if (!actorRoles.includes('root') && !await db.one('SELECT 1 FROM user_organization WHERE user_id=? AND organization_id=?',
         [ctx.user.id, orgId])) throw new Error('Organization changed')
       if (action === 'password') {
@@ -158,10 +147,10 @@ async function apply(ctx, action, target, orgId, batch, prepared) {
 async function campus(ctx, action) {
   if (action === 'password') requireCredentials(ctx)
   if (!ctx.user) return reject(ctx, 401, '请先登录', null, 2001)
-  if (highest(ctx.user.roles) === 'user') return reject(ctx, 403, '没有权限执行此操作')
+  if (!canManageCampus(ctx.user.roles)) return reject(ctx, 403, '没有权限执行此操作')
   const list = action === 'users'
   const rawOrg = (list ? ctx.query : ctx.body).organization_id
-  if (!positive(rawOrg)) return reject(ctx, 422, 'organization_id 必须为正整数')
+  if (!isCampusId(rawOrg)) return reject(ctx, 422, 'organization_id 必须为正整数')
   const orgId = +rawOrg
   if (!await ctx.db.one('SELECT 1 FROM organization WHERE id=?', [orgId])) return reject(ctx, 422, '组织不存在')
   if (!ctx.user.roles.includes('root') &&
@@ -169,26 +158,11 @@ async function campus(ctx, action) {
     return reject(ctx, 403, '不能管理非本组织账号')
   }
   if (list) return listing(ctx, await members(ctx, orgId, String(ctx.query.search ?? '').trim()))
-  const raw = ids(ctx.body.user_ids)
-  if (!Array.isArray(raw)) return reject(ctx, 422, 'user_ids 必须为数组')
-  if (!raw.every(positive)) return reject(ctx, 422, 'user_ids 仅允许正整数')
-  const requested = [...new Set(raw.map(Number))]
-  const scope = String(ctx.body.operation_scope ?? '').trim().toLowerCase()
-  const batch = requested.length !== 1 || ['batch', 'bulk', 'all'].includes(scope)
-  const candidates = await members(ctx, orgId, '')
-  const byId = new Map(candidates.map(user => [user.id, user]))
-  const targets = []
-  const skipped = []
-  for (const id of requested.length ? requested : byId.keys()) {
-    const user = byId.get(id)
-    if (!user) return reject(ctx, 403, '存在不可管理的目标账号', { user_id: id })
-    const role = highest(user.roles)
-    if (batch && role !== 'user') {
-      skipped.push({ user_id: id, username: user.username, role, reason: '统一操作不处理 root/admin/manager 账号' })
-    } else {
-      targets.push(user)
-    }
-  }
+  const selection = parseCampusSelection(ctx.body.user_ids, ctx.body.operation_scope)
+  if (selection.error) return reject(ctx, 422, selection.error)
+  const { batch } = selection
+  const { targets, skipped, deniedId } = selectCampusTargets(selection, await members(ctx, orgId, ''))
+  if (deniedId !== undefined) return reject(ctx, 403, '存在不可管理的目标账号', { user_id: deniedId })
   if (!targets.length) return reject(ctx, 422, batch ? '统一操作没有可操作的普通用户' : '没有可操作的目标账号', null, 4221)
   const skips = { skipped_count: skipped.length, skipped_targets: skipped }
   if (action === 'clear-content-preview') return ok({ ...await preview(ctx, targets), ...skips })
