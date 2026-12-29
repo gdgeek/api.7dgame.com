@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { connect } from '../src/database.js'
 import { can } from '../src/identity/rbac.js'
+import { campusRoutes } from '../src/assets/campus.js'
 import { lifecycleRoutes } from '../src/identity/lifecycle.js'
 import { userRoutes } from '../src/identity/users.js'
 import { users } from '../src/management/queries.js'
@@ -291,6 +292,27 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       assert.deepEqual(await db.query('SELECT username FROM user WHERE username IN (?)', [entries.map(row => row.username)]),
         [{ username:'before_removal' }])
       assert.deepEqual(await db.query('SELECT * FROM user_organization WHERE organization_id=?', [id]), [])
+    })
+
+    await t.test('campus selection uses the same text ID matching as individual role checks', async () => {
+      const group = await db.query("INSERT INTO organization (name,title,created_at,updated_at) VALUES ('campus_group','Campus',1,1)")
+      const organization_id = group.insertId
+      await db.query("INSERT INTO user (id,username) VALUES (12,'twelve'),(13,'thirteen'),(14,'fourteen')")
+      await db.query('INSERT INTO user_organization (user_id,organization_id) VALUES (2,?),(12,?),(13,?),(14,?)',
+        [organization_id,organization_id,organization_id,organization_id])
+      // The bundled unicode_ci collation equates these full-width digits with
+      // the ASCII IDs. A padded numeric string still belongs to a different ID.
+      await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES " +
+        "('user','12'),('user','13'),('user','14'),('root','１２'),('manager','１３'),('admin','014')")
+      const ctx = { db, user:{ id:2, roles:['admin'] }, query:{ organization_id }, status:assert.fail }
+      const result = await campusRoutes['v1/plugin-campus/users'](ctx)
+      assert.deepEqual(result.data.map(row => [row.id, row.primary_role]), [[14,'user'],[13,'manager']])
+      assert.deepEqual(result.data[1].roles, ['manager','user'])
+      const preview = await campusRoutes['v1/plugin-campus/clear-content-preview']({
+        ...ctx, body:{ organization_id, user_ids:[13,14] },
+      })
+      assert.equal(preview.data.skipped_count, 1)
+      assert.deepEqual(preview.data.targets.map(row => row.user_id), [14])
     })
 
     await t.test('incomplete role configuration rolls back the failed account only', async () => {

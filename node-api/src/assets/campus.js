@@ -30,13 +30,16 @@ async function members(ctx, orgId, search) {
   const users = await ctx.db.query(sql + ' ORDER BY u.username,u.id', args)
   const candidates = new Map()
   if (!users.length) return candidates
+  // Match direct role lookups under the assignment column's collation.
+  // Group by the actual account ID, never by coercing legacy text to a number.
   const assignments = await ctx.db.query(
-    'SELECT a.user_id,i.name FROM auth_assignment a JOIN auth_item i ON i.name=a.item_name AND i.type=1 WHERE a.user_id IN (?)',
-    [users.map(user => String(user.id))])
-  const roleMap = new Map(users.map(user => [user.id, []]))
-  for (const role of assignments) roleMap.get(+role.user_id)?.push(role.name)
+    `SELECT u.id AS user_id,i.name FROM auth_assignment a JOIN auth_item i ON i.name=a.item_name AND i.type=1
+     JOIN user u ON a.user_id=CAST(u.id AS CHAR CHARACTER SET ascii)
+     WHERE u.id IN (?) ORDER BY u.id,a.item_name`, [users.map(user => user.id)])
+  const roleMap = new Map(users.map(user => [String(user.id), []]))
+  for (const role of assignments) roleMap.get(String(role.user_id)).push(role.name)
   for (const row of users) {
-    const roles = roleMap.get(row.id)
+    const roles = roleMap.get(String(row.id))
     const role = campusRole(ctx.user.roles, roles)
     if (role) candidates.set(row.id, { user: { ...row, roles }, role })
   }
