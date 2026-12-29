@@ -597,7 +597,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     await t.test('distinct new accounts can finish their profile checks concurrently', async () => {
       const responses = await overlapInserts('INSERT INTO user_info', concurrent =>
         Promise.all(['parallel_a', 'parallel_b'].map(username => create({
-          db:concurrent, status:assert.fail,
+          db:concurrent, user:{ id:2, roles:['admin'] }, status:assert.fail,
           body:{ username, password:'FixtureOnly!-' + randomBytes(12).toString('hex') + '7' },
         }))))
       assert.deepEqual(responses.map(row => row.code), [0, 0])
@@ -656,7 +656,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       const id = group.insertId
       const statuses = []
       const createWith = (username, adapter) => create({
-        db:adapter, body:{ username, password, organization_ids:[id] }, status:code => statuses.push(code),
+        db:adapter, user:{ id:2, roles:['admin'] }, body:{ username, password, organization_ids:[id] }, status:code => statuses.push(code),
       })
       let failedReads = 0
       function failRead(connection) {
@@ -690,6 +690,35 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       assert.deepEqual(statuses, [500, 422])
     })
 
+    await t.test('batch creation preserves earlier rows and uses the current permission and rank on later rows', async () => {
+      const password = 'LocalOnly!-' + randomBytes(12).toString('hex') + '7'
+      const entries = ['user', 'admin', 'user'].map((role, index) => ({ username:'batch_check_' + index, role, password }))
+      for (const retainGrant of [false, true]) {
+        const rollback = new Error('discard batch actors')
+        await assert.rejects(db.transaction(async tx => {
+          let count = 0
+          const adapter = { ...tx, async transaction(work, options) {
+            if (++count === 2) {
+              await tx.query("DELETE FROM auth_assignment WHERE user_id='2'")
+              await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES ('2','manager')")
+              if (retainGrant) await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES " +
+                "('2','@restful/v1/plugin-user/batch-create-users'),('2','user-management.create-user')")
+            }
+            return tx.transaction(work, options)
+          } }
+          const result = await batch({ db:adapter, user:{ id:2, roles:['admin'] }, body:{ users:entries }, status:assert.fail })
+          assert.equal(result.code, 0)
+          assert.equal(count, retainGrant ? 3 : 2)
+          assert.deepEqual(result.data.results.map(row => row.success), [true,false,retainGrant])
+          assert.equal(result.data.results[1].error, retainGrant ? '不能分配高于自身的角色' : '没有权限执行此操作')
+          const saved = await tx.query('SELECT username FROM user WHERE username IN (?) ORDER BY username',
+            [entries.map(row => row.username)])
+          assert.deepEqual(saved.map(row => row.username), retainGrant ? ['batch_check_0','batch_check_2'] : ['batch_check_0'])
+          throw rollback
+        }), err => err === rollback)
+      }
+    })
+
     await t.test('batch creation keeps committed rows when the selected group disappears', async () => {
       const { insertId:id } = await db.query("INSERT INTO organization (name,title,created_at,updated_at) VALUES ('batch_org','Batch',1,1)")
       const password = 'LocalOnly!-' + randomBytes(12).toString('hex') + '7'
@@ -703,7 +732,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
             return db.transaction(work, options)
           },
         },
-        user:{ roles:['root'] }, status:assert.fail, body:{ users:entries, organization_ids:[id] },
+        user:{ id:2, roles:['admin'] }, status:assert.fail, body:{ users:entries, organization_ids:[id] },
       })
       assert.deepEqual(result.data.results.map(row => row.success), [true, false])
       assert.equal(result.data.results[1].error, '创建用户失败')

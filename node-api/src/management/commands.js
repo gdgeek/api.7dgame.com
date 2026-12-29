@@ -1,6 +1,6 @@
 import { accountSaveOptions, initializeAccount } from '../identity/account-initialization.js'
 import { HttpError } from '../http.js'
-import { targetWrite } from './actor.js'
+import { actorDenied, actorWrite, targetWrite } from './actor.js'
 import { deleteLockedAccount, deletionOptions } from '../identity/account-deletion.js'
 import { AccountConflict, findUsername, writeAccountRow } from '../identity/account-conflict.js'
 import { replaceAccountRoles } from '../identity/role-assignment.js'
@@ -59,14 +59,38 @@ export async function create(ctx) {
   try {
     if (!await validNickname(db, optional(body.nickname))) return invalid(ctx, '昵称无效')
     const fields = await userFields(body)
-    return await db.transaction(async tx => {
+    return await actorWrite(ctx, 'create-user', async ({ db:tx }) => {
       const row = await insertUser(tx, fields, 'user', ids)
       return { code: 0, data: await managed(tx, row, ['user']) }
-    }, accountSaveOptions)
+    }, { options:accountSaveOptions })
   } catch (error) {
+    if (error instanceof HttpError) throw error
     if (error instanceof OrganizationRemoved) return missingOrganization(ctx)
     if (error instanceof AccountConflict) return conflict(ctx, error.field)
     return fail(ctx, 500, 5000, '创建用户失败')
+  }
+}
+
+const rankError = '不能分配高于自身的角色'
+
+async function createBatchRow(ctx, entry, username, { ids, level, acceptsNickname }) {
+  if (!username || Array.from(username).length > 64) return { error:'用户名不能为空且不超过64字符' }
+  const errors = passwordErrors(entry.password, { username, email:optional(entry.email) })
+  if (errors.length) return { error:errors.join('；') }
+  const { role } = entry
+  if (!roleLevel(role) || role === 'root') return { error:'角色无效或不允许分配 root' }
+  if (roleLevel(role) > level) return { error:rankError }
+  if (await findUsername(ctx.db, username)) return { error:'用户名已存在' }
+  try {
+    if (!await acceptsNickname(optional(entry.nickname))) return { error:'昵称无效' }
+    const fields = await userFields({ ...entry, username })
+    return await actorWrite(ctx, 'batch-create-users', ({ db, user }) => {
+      if (roleLevel(role) > highestLevel(user.roles)) return { error:rankError }
+      return insertUser(db, fields, role, ids)
+    }, { options:accountSaveOptions, denied:status => ({ denied:status }) })
+  } catch (error) {
+    if (error instanceof HttpError) throw error
+    return { error:error instanceof AccountConflict && error.field === 'username' ? '用户名已存在' : '创建用户失败' }
   }
 }
 
@@ -75,37 +99,24 @@ export async function batch(ctx) {
   if (!Array.isArray(ids)) return ids
   const inputs = ctx.body.users
   if (!Array.isArray(inputs) || inputs.length < 1 || inputs.length > 100) return invalid(ctx, '用户数组长度必须在 1-100 之间')
-  const operator = highestLevel(ctx.user.roles)
-  const acceptsNickname = nicknameValidator(ctx.db)
+  const selection = { ids, level:highestLevel(ctx.user.roles), acceptsNickname:nicknameValidator(ctx.db) }
   const results = []
   let success = 0
-  // Each row commits independently. Preserve input order even if validation fails.
+  let stopped
+  // Each row commits independently. Preserve earlier commits on revocation
+  // without validating or looking up any remaining usernames.
   for (const [index, entry] of inputs.entries()) {
     const username = string(entry?.username).trim()
-    const role = entry?.role
-    const problem = error => results.push({ index, username, success: false, error })
-    if (!username || Array.from(username).length > 64) {
-      problem('用户名不能为空且不超过64字符')
-      continue
+    const row = stopped ?? await createBatchRow(ctx, entry, username, selection)
+    if (row.denied) {
+      if (!success) return actorDenied(ctx, row.denied)
+      stopped = { error:row.denied === 401 ? '当前账号已失效' : '没有权限执行此操作' }
     }
-    const errors = passwordErrors(entry.password, { username, email: optional(entry.email) })
-    if (errors.length) problem(errors.join('；'))
-    else if (!roleLevel(role) || role === 'root') problem('角色无效或不允许分配 root')
-    else if (roleLevel(role) > operator) problem('不能分配高于自身的角色')
-    else if (await findUsername(ctx.db, username)) problem('用户名已存在')
+    const error = stopped?.error ?? row.error
+    if (error) results.push({ index, username, success:false, error })
     else {
-      try {
-        if (!await acceptsNickname(optional(entry.nickname))) {
-          problem('昵称无效')
-          continue
-        }
-        const fields = await userFields({ ...entry, username })
-        const { id } = await ctx.db.transaction(tx => insertUser(tx, fields, role, ids), accountSaveOptions)
-        results.push({ index, username, success: true, id })
-        success++
-      } catch (error) {
-        problem(error instanceof AccountConflict && error.field === 'username' ? '用户名已存在' : '创建用户失败')
-      }
+      results.push({ index, username, success:true, id:row.id })
+      success++
     }
   }
   const data = { total: inputs.length, success, failed: inputs.length - success, results }

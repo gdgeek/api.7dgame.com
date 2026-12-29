@@ -1,9 +1,33 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { error } from '../src/http.js'
-import { changeRole, remove, update } from '../src/management/commands.js'
+import { batch, changeRole, create, remove, update } from '../src/management/commands.js'
 
 const commands = { 'update-user':update, 'delete-user':remove, 'change-role':changeRole }
+
+test('single and batch creation stop when access is withdrawn during preparation', async () => {
+  for (const command of [create, batch]) {
+    const statements = []
+    let status = 200
+    const db = {
+      transaction:fn => fn(db), one:async () => null,
+      async query(sql, args) {
+        statements.push(sql)
+        if (sql.startsWith('SELECT id,status FROM user ')) {
+          assert.deepEqual(args, [[9]])
+          return [{ id:9, status:10 }]
+        }
+        return []
+      },
+    }
+    const entry = { username:'learner', role:'user', password:'Fixture-Only5' }
+    const result = await command({ db, error, user:{ id:9, roles:['admin'] }, status:n => { status = n },
+      body:{ id:42, ...entry, users:[entry] } })
+    assert.equal(status, 403)
+    assert.deepEqual(result, { code:2003, message:'没有权限执行此操作' })
+    assert.equal(statements.filter(sql => /^(INSERT|DELETE|UPDATE)/.test(sql)).length, 0)
+  }
+})
 
 test('local target writes recheck the operator before touching target data', async () => {
   for (const [name, command] of Object.entries(commands)) {
