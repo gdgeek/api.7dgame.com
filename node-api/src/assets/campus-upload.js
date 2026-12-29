@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { createReadStream, constants } from 'node:fs'
-import { copyFile } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
 import { basename, extname } from 'node:path'
 import { initializationProblem } from './initialization.js'
 import { error } from '../http.js'
-import { storagePath, storageUrl } from './storage.js'
+import { isEncodableJson } from '../mysql-json.js'
+import { columnTextError } from '../mysql-text.js'
+import { prepareCampusFile } from './campus-storage.js'
+import { storageUrl } from './storage.js'
 import { assertFields } from './validation.js'
 
 const extensions = {
@@ -21,12 +23,20 @@ const forbiddenTypes = new Set([
 ])
 
 const extension = name => extname(name).slice(1).toLowerCase()
-const limit = value => Buffer.from(value).subarray(0, 255).toString().replace(/\uFFFD$/, '')
+
+// Like mb_strcut, Buffer.write stops before the first incomplete character.
+function limit(ctx, value, message) {
+  if (!value.isWellFormed()) ctx.error(400, message)
+  if (Buffer.byteLength(value) <= 255) return value
+  const bytes = Buffer.alloc(255)
+  const end = bytes.write(value)
+  return bytes.toString('utf8', 0, end)
+}
 
 function filename(ctx, value) {
   const result = String(value ?? '').trim()
   if (!result || /[\x00-\x1f\x7f/\\]|\.\./.test(result)) ctx.error(400, '非法文件名')
-  return limit(result)
+  return limit(ctx, result, '非法文件名')
 }
 
 function kind(ctx, name, upload) {
@@ -62,7 +72,7 @@ function check(ctx, name, type, size, key, md5) {
 function mime(ctx, value) {
   const type = String(value ?? '').trim().toLowerCase()
   if (forbiddenTypes.has(type)) ctx.error(400, '不支持的资源文件类型')
-  return limit(type || 'application/octet-stream')
+  return limit(ctx, type || 'application/octet-stream', '不支持的资源文件类型')
 }
 
 function metadata(ctx, input, thumbnail = false) {
@@ -110,43 +120,57 @@ async function multipart(ctx, upload) {
   const key = type + '/' + md5 + '.' + extension(name)
   const file = { key, url: storageUrl(ctx, 'store', key), filename: name, size: upload.size, md5, type: contentType }
   assertFields(ctx, 'file', file)
-  const target = await storagePath(ctx, 'store', key, true)
-  try { await copyFile(upload.path, target, constants.COPYFILE_EXCL) }
-  catch (err) { if (err.code !== 'EEXIST') ctx.error(500, '保存资源文件失败') }
-  return { type, file }
+  return { type, file, publish: await prepareCampusFile(ctx, upload.path, key) }
 }
 
 export async function campusUpload(ctx) {
   let info = ctx.body.info
   if (info === '' || info == null) info = null
   else {
+    if (!isEncodableJson(info)) ctx.error(400, '资源说明格式不合法')
     info = typeof info === 'object' ? JSON.stringify(info).replaceAll('/', '\\/') : String(info)
     if (Buffer.byteLength(info) > 16384) ctx.error(400, '资源说明过长')
   }
   const input = { ...ctx.body, ...(typeof ctx.body.file === 'object' && ctx.body.file) }
-  const { type, file } = ctx.files.file ? await multipart(ctx, ctx.files.file) : metadata(ctx, input)
-  const name = limit(String(ctx.body.name ?? basename(file.filename, extname(file.filename))).trim() || '未命名资源')
+  const title = ctx.body.name == null ? null : limit(ctx, String(ctx.body.name).trim() || '未命名资源', '非法资源名')
+  const { type, file, publish } = ctx.files.file ? await multipart(ctx, ctx.files.file) : metadata(ctx, input)
+  const name = title ?? (basename(file.filename, extname(file.filename)).trim() || '未命名资源')
   let image
   if (!ctx.files.file && input.image && !(typeof input.image === 'object' && !Object.keys(input.image).length)) {
     if (typeof input.image !== 'object') ctx.error(400, '缩略图信息格式不合法')
     image = metadata(ctx, input.image, true).file
   }
-  return { type, name, file, image, info }
+  return { type, name, file, image, info, publish, checks: new Map() }
 }
 
 export async function assignResource(db, id, upload) {
-  const { type, name, file, image, info } = upload
+  const { type, name, file, image, info, checks = new Map() } = upload
   const problem = initializationProblem(type, info)
   if (problem) error(422, '创建资源记录失败: ' + JSON.stringify({ info: [problem.message] }))
+  // The batch shares immutable metadata, but each recipient may already own
+  // a file. Check newly inserted fields only after the per-owner lookup.
+  async function validate(path, row, fields) {
+    const table = path === 'image' ? 'file' : path
+    for (const field of fields) {
+      const key = path + '.' + field
+      if (!checks.has(key)) checks.set(key, await columnTextError(db, table, field, row[field]))
+      if (checks.get(key)) error(422, key + checks.get(key))
+    }
+  }
   async function ensure(row) {
+    const path = row === image ? 'image' : 'file'
+    await validate(path, row, ['key'])
     const previous = await db.one('SELECT id FROM file WHERE user_id=? AND file.key=? ORDER BY id DESC LIMIT 1', [id, row.key])
     if (previous) return previous.id
+    await validate(path, row, ['filename', 'type', 'url'])
     return (await db.query('INSERT INTO file SET ?', [{ ...row, user_id: id }])).insertId
   }
+  await validate('resource', upload, ['name'])
   const file_id = await ensure(file)
   const image_id = image ? await ensure(image) : ['picture', 'video'].includes(type) ? file_id : null
   const { insertId } = await db.query('INSERT INTO resource SET ?', [{
     type, name, file_id, image_id, author_id: id, updater_id: id, uuid: randomUUID(), info: info == null ? null : JSON.stringify(info)
   }])
+  await upload.publish?.()
   return { file_id, image_id, resource_id: insertId, resource_name: name, resource_type: type }
 }

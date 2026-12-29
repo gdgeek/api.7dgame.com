@@ -9,6 +9,7 @@ import {
 } from './campus-policy.js'
 import { campusPage, campusPreview } from './campus-read.js'
 import { assignResource, campusUpload } from './campus-upload.js'
+import { CampusStorageError } from './campus-storage.js'
 import { importScene, parseZip, validatePackage } from './packages.js'
 import { removeUnusedResourceFiles } from './resource-file-cleanup.js'
 
@@ -105,6 +106,7 @@ async function apply(ctx, action, target, orgId, batch, prepared) {
     }, action === 'password' ? accountSaveOptions : undefined)
     return { ...result, success: true, message: success, ...extra }
   } catch (err) {
+    if (err instanceof CampusStorageError) throw err
     // Database errors may include credentials, uploaded data or raw statements.
     const detail = action === 'password' ? {} : { error: err.status && err.status < 500 ? err.message : failure }
     return { ...result, success: false, message: failure, ...detail }
