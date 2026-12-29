@@ -10,6 +10,7 @@ import { connect } from '../src/database.js'
 import { can } from '../src/identity/rbac.js'
 import { campusRoutes } from '../src/assets/campus.js'
 import { crudRoutes } from '../src/assets/crud.js'
+import { registeredUpload } from '../src/assets/upload-registration.js'
 import { lifecycleRoutes } from '../src/identity/lifecycle.js'
 import { userRoutes } from '../src/identity/users.js'
 import { routes as educationRoutes } from '../src/education.js'
@@ -198,6 +199,25 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       assert.deepEqual(await db.one('SELECT points FROM user_info WHERE avatar_id=90'), { points:125 })
       await db.query('DELETE FROM user_info WHERE avatar_id=90')
       await db.query('DELETE FROM file WHERE id=90')
+    })
+
+    await t.test('upload registration checks every candidate without crossing owners or collating filenames', async () => {
+      const rollback = new Error('discard upload registrations')
+      await assert.rejects(db.transaction(async tx => {
+        const filename = 'café.txt', md5 = 'a'.repeat(32), key = 'docs/' + filename
+        const input = { key, filename, md5, bucket:'store' }
+        const registered = () => registeredUpload({ db:tx, env:{}, user:{ id:1 } }, input)
+        const rows = Array.from({ length:130 }, (_, i) => [1, md5, filename, '/storage/store/v' + i + '/' + filename])
+        rows.push([1, md5, 'docs/cafe.txt', '/storage/store/' + key], [2, md5, key, '/storage/store/' + key])
+        await tx.query('INSERT INTO file(user_id,md5,file.key,url) VALUES ' + rows.map(() => '(?,?,?,?)').join(','), rows.flat())
+        assert.equal(await registered(),false)
+        await tx.query('INSERT INTO file(user_id,md5,file.key,url) VALUES(1,?,?,?)',
+          [md5, filename, '/storage/store/docs/caf%C3%A9.txt'])
+        assert.equal(await registered(),true)
+        input.key = '📁/' + filename
+        assert.equal(await registered(),false)
+        throw rollback
+      }), e => e === rollback)
     })
 
     // A grant on the legacy text key '01' must not rank account 1 as root.

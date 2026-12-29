@@ -5,6 +5,7 @@ import { resolve, basename, dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import mime from 'mime-types'
 import { requireManagement } from './access.js'
+import { registeredUpload } from './upload-registration.js'
 import readings from './transliteration.json' with { type: 'json' }
 
 // Yii uses ICU Any-Latin; Latin-ASCII for the legacy filename parameter.
@@ -179,19 +180,19 @@ async function uploadFile(ctx) {
   const filename = String(data.filename ?? '').trim()
   const directory = trimPath(data.directory ?? '')
   const md5 = String(data.md5 ?? '').toLowerCase()
+  const validDigest = /^[0-9a-f]{32}$/.test(md5)
   const bucket = String(data.bucket ?? 'store')
   if (!filename || filename.includes('/') || unsafe(filename)) ctx.error(400, '非法文件名')
   if (unsafe(directory) || [directory.split('/')[0], filename].includes('.parts')) ctx.error(400, '非法目录')
   if (directory === 'subtitles' || directory.startsWith('subtitles/')) {
     await requireManagement(ctx)
     if (!['raw', 'store'].includes(bucket) || directory !== 'subtitles/' + ctx.user.id ||
-        filename !== md5 + '.json' || !/^[0-9a-f]{32}$/.test(md5)) ctx.error(403, 'Invalid subtitle upload scope.')
+        filename !== md5 + '.json' || !validDigest) ctx.error(403, 'Invalid subtitle upload scope.')
   }
   if (!buckets.includes(bucket)) ctx.error(400, '非法存储桶')
   const key = directory ? directory + '/' + filename : filename
   if (head) {
-    const registered = await ctx.db.one('SELECT id FROM file WHERE user_id=? AND file.key=? AND md5=? LIMIT 1',
-      [ctx.user.id, filename, md5])
+    const registered = validDigest && await registeredUpload(ctx, { bucket, key, filename, md5 })
     if (!registered || !(await exists(await storagePath(ctx, bucket, key)))?.isFile()) ctx.error(404, '')
     ctx.status(204)
     return null
@@ -204,7 +205,7 @@ async function uploadFile(ctx) {
       uploaded > size || !Number.isSafeInteger(skip * block) || !Number.isInteger(skip)) {
     ctx.error(400, '非法文件大小')
   }
-  if (!/^[a-f0-9]{32}$/.test(md5)) ctx.error(400, '非法 MD5')
+  if (!validDigest) ctx.error(400, '非法 MD5')
   const upload = ctx.files.file
   // UploadController throws a base exception for an absent file.
   if (!upload) ctx.error(500, '服务器内部错误。')

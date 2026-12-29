@@ -181,10 +181,59 @@ test('storage rejects traversal and symlinks, resumes by offset and verifies dig
   await assert.rejects(routes['storage/file'](ctx), { status: 403 })
   ctx.req.method = 'HEAD'
   ctx.query = ctx.body
-  ctx.db = { one: async () => null }
+  const registrations = []
+  ctx.db = { query: async (sql, args) => {
+    assert.match(sql, /FROM file WHERE user_id=\? AND CAST\(file.key AS BINARY\) IN \(\?\) AND md5=\?/)
+    assert.deepEqual(args.slice(0, 4), [7, [output.key, output.filename], output.md5, 0])
+    return registrations
+  } }
   await assert.rejects(upload(ctx), { status: 404 })
-  ctx.db.one = async () => ({ id: 1 })
+  registrations.push({ key: output.key, md5, url: output.url })
   assert.equal(await upload(ctx), null)
+})
+
+test('upload HEAD matches the object path across full keys and older filename registrations', async t => {
+  const root = await scratch(t)
+  const filename = '图 1+.txt', md5 = createHash('md5').update('sample').digest('hex')
+  const key = 'docs/' + filename
+  const registrations = []
+  const ctx = context({
+    env: { LOCAL_STORAGE_ROOT: root, LOCAL_STORAGE_PUBLIC_BASE_URL: 'https://cdn.invalid/assets/' },
+    req: { method: 'HEAD' }, query: { filename, md5, directory: 'docs' },
+    db: { query: async () => registrations }, status: n => assert.equal(n, 204)
+  })
+  await mkdir(join(root, 'store/docs'), { recursive: true })
+  await writeFile(join(root, 'store', key), 'sample')
+  const head = () => routes['v1/upload/file'](ctx)
+  const path = 'docs/' + encodeURIComponent(filename)
+  for (const [registered, url] of [
+    [filename, '/storage/store/other/' + filename],
+    [filename, '/storage/raw/' + path],
+    [key, 'https://cdn.invalid/assets/derived/' + path],
+    [filename, '/api/storage/store/docs/invalid%'],
+    [filename.toUpperCase(), '/storage/store/' + path]
+  ]) {
+    registrations.push({ key: registered, url, md5 })
+  }
+  await assert.rejects(head(), { status: 404 })
+  for (const url of ['/storage/store/' + path, 'http://[ip]/api/storage/store/' + path,
+    'https://cdn.invalid/assets/store/' + path + '?v=1#image']) {
+    registrations.push({ key: filename, url, md5: md5.toUpperCase() })
+    assert.equal(await head(), null)
+    registrations.pop()
+  }
+  ctx.env.LOCAL_STORAGE_PUBLIC_BASE_URL = '/storage/media'
+  registrations.length = 0
+  registrations.push({ key, md5, url: '/storage/media/store/' + path })
+  assert.equal(await head(), null)
+  registrations.pop()
+  registrations.push({ key, md5, url: null })
+  assert.equal(await head(), null)
+  ctx.db = { query: assert.fail }
+  for (const invalid of ['', 'bad', '🌈']) {
+    ctx.query.md5 = invalid
+    await assert.rejects(head(), { status: 404 })
+  }
 })
 
 test('subtitle SRT normalization preserves PHP bytes and detects changed files', async t => {
