@@ -4,14 +4,21 @@ import { routes } from '../src/education.js'
 import { error } from '../src/http.js'
 
 function school(t, existing) {
+  let fields
   const db = {
     transaction: work => work(db),
     one: async sql => {
       if (sql.startsWith('SHOW COLUMNS')) return null
-      if (sql.includes('FROM `user`')) return { id:11 }
-      return { id:7, ...existing, ...db.query.mock.calls.at(-1)?.arguments[1][0] }
+      return { id:7, ...existing, ...fields }
     },
-    query: t.mock.fn(async () => ({ insertId:7 })),
+    query: t.mock.fn(async (sql, [value]) => {
+      if (sql === 'SELECT id FROM user WHERE id IN (?) ORDER BY id FOR SHARE') {
+        return value.includes(11) ? [{ id:11 }] : []
+      }
+      assert.match(sql, /^(INSERT INTO|UPDATE) `edu_school` SET /)
+      fields = value
+      return { insertId:7 }
+    }),
   }
   const route = 'v1/edu-school/' + (existing ? 'update' : 'create')
   const ctx = {
@@ -40,4 +47,18 @@ test('schools accept named creates and partial updates on the legacy principal s
   assert.equal(result.principal, 11)
   const update = school(t, { name:'学校' })
   assert.equal((await update.save({ info:{ grade:3 } })).name, '学校')
+})
+
+test('principal assignment requires a current user and only null clears the link', async t => {
+  const { ctx, save } = school(t, { name:'学校', principal:11 })
+  for (const principal_id of ['', ' ', [], 'missing', 99]) {
+    const result = await save({ principal_id, name:'changed' })
+    assert.equal(ctx.code, 422)
+    assert.equal(result[0].field, 'principal_id')
+  }
+  assert.deepEqual(ctx.db.query.mock.calls.map(call => call.arguments), [
+    ['SELECT id FROM user WHERE id IN (?) ORDER BY id FOR SHARE', [[99]]]
+  ])
+  assert.equal((await save({ name:'new' })).principal, 11)
+  assert.equal((await save({ principal_id:null })).principal, null)
 })

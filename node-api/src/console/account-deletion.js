@@ -1,5 +1,6 @@
 import { fileReferences } from '../assets/file-references.js'
 import { fileReferenceOwners } from '../identity/account-files.js'
+import { principalColumns } from '../identity/account-schools.js'
 import { authoredTables } from '../identity/contributor-policy.js'
 import { referenceRules, requireReference } from './reference-rules.js'
 
@@ -20,7 +21,7 @@ export async function accountDeletionPlan(db, id) {
     const tables = [...new Set(['file', 'snapshot', ...fileReferences.map(ref => ref.table)])]
     const keys = await referenceRules(tx, tables)
     const fileRule = requireReference(keys, 'file', 'user_id', 'user').onDelete
-    const principal = ['principal', 'principal_id'].filter(column =>
+    const principal = principalColumns.filter(column =>
       keys.some(k => k.childTable === 'edu_school' && k.childColumn === column))
     if (principal.length !== 1) throw new Error('Unknown school principal relationship.')
 

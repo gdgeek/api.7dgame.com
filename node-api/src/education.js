@@ -3,7 +3,7 @@ import { containsPattern } from './sql-pattern.js'
 import { phpJson } from './format.js'
 import { principalColumn } from './database.js'
 import { decoded, pick } from './assets/models.js'
-import { fileLinkWrite, validFileLink } from './assets/file-link-write.js'
+import { fileLinkWrite, referenceWrite, validFileLink } from './assets/file-link-write.js'
 import { groupPage } from './education/group-models.js'
 import { enrollmentWrite, isEnrollment, validateEnrollment } from './education/enrollment.js'
 import { schoolPage } from './education/school-models.js'
@@ -119,6 +119,7 @@ async function save(ctx,type,existing,body = ctx.body) {
   for (const field of config.fields) {
     const value = fields[field]
     if (field === 'info' && value != null) fields.info = JSON.stringify(value)
+    else if (field === 'principal_id' && value != null && empty(value)) invalid(field,'必须是整数。')
     else if (empty(value)) continue
     else if (Object.hasOwn(references,field)) {
       if (!['string','number'].includes(typeof value) || !/^\s*[+-]?\d+\s*$/.test(value)) invalid(field,'必须是整数。')
@@ -132,7 +133,8 @@ async function save(ctx,type,existing,body = ctx.body) {
     for (const [field,target] of Object.entries(references)) {
       const value = fields[field]
       if (empty(value) || errors.some(e=>e.field===field)) continue
-      const found = target === 'file' ? await validFileLink(ctx, value) : await child(db,target,value)
+      const found = field === 'principal_id' ? ctx.referencedUsers?.has(+value) :
+        target === 'file' ? await validFileLink(ctx, value) : await child(db,target,value)
       if (!found) invalid(field,'是无效的。')
     }
   }
@@ -175,7 +177,8 @@ async function crud(ctx,type,action) {
   if (action === 'index') return list(ctx,type,action)
   if (action === 'view') return model(ctx,type,await find(ctx,type,ctx.params.id))
   const files = action !== 'delete' && models[type].fields.includes('image_id') ? [ctx.body.image_id] : []
-  return fileLinkWrite(ctx, files, async tx => {
+  const users = action !== 'delete' && type === 'edu-school' ? [ctx.body.principal_id] : []
+  return referenceWrite(ctx, { files, users }, async tx => {
     const { db } = tx
     const row = action === 'create' ? null : await find(tx,type,ctx.params.id,true)
     if (type === 'group' && row && +row.user_id !== +ctx.user.id) ctx.error(403,'Only the group owner can modify this group.')

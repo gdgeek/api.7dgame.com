@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { error } from '../src/http.js'
-import { fileLinkWrite, validFileLink } from '../src/assets/file-link-write.js'
+import { fileLinkWrite, referenceWrite, validFileLink } from '../src/assets/file-link-write.js'
 
 function fixture({ locked = [3, 7], file = { id:9, user_id:7 } } = {}) {
   const calls = []
@@ -43,6 +43,18 @@ test('lock each owner once before the target, then check the current file in the
   assert.deepEqual(calls, [
     ['candidates', [9, 11, 12]], ['begin', options], ['lock', [3, 7]], ['target'], ['file', 9]
   ])
+})
+
+test('lock direct account references and cover owners together, without assuming every account exists', async () => {
+  const { ctx, calls } = fixture()
+  await referenceWrite(ctx, { files:[9,11,12], users:[' +03 ', 2, 7, 2] }, tx => {
+    assert.deepEqual([...tx.referencedUsers], [3, 7])
+    assert.equal(tx.referencedUsers.has(2), false)
+  })
+  assert.deepEqual(calls.at(-1), ['lock', [2, 3, 7]])
+  calls.length = 0
+  await referenceWrite(ctx, { users:[7, 3] }, tx => assert.equal(tx.referencedUsers.has(7), true))
+  assert.deepEqual(calls, [['begin', undefined], ['lock', [3, 7]]])
 })
 
 test('a disappeared owner, removed file or owner change conflicts, even if the new owner was also locked', async () => {

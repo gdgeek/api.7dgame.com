@@ -60,6 +60,8 @@ MySQL 的 DDL 会独立提交。写命令只创建新表，不覆盖已有同名
 | `restrict` | 引用可能阻止删除。 |
 | `file-retained` | 文件所属账号的外键不执行级联。结合 `fileOwnerRule` 核对文件会保留还是操作会被阻止。 |
 
+计划反映外键的行为。对学校负责人，主 API 和 Identity 检查 `edu_school.principal` 和 `edu_school.principal_id`。实际规则为 `CASCADE`、`RESTRICT` 或 `NO ACTION` 且账号仍在任时，删除账号返回 HTTP 409。先移交职务或通过学校更新接口显式将 `principal_id` 设为 `null`。规则为 `SET NULL` 时由数据库解除职务。检查不会修改外键。
+
 同一条业务记录可涉及多个字段，不能把数量相加当成删除总数。检查没有递归统计下游成员、场景关系、JSON 内容或插件数据，也不锁定后续写入。空列表不能证明删除安全。计划仅供核对，不代替授权或备份。
 
 ## 封面和头像的文件外键专项检查
