@@ -140,6 +140,12 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       const initial = await history()
       await db.query("UPDATE user SET nickname='学员' WHERE id=1")
       assert.equal(JSON.parse(await run('db/nickname/plan')).status, 'pending')
+      const nickname = '𠮷 🚲'
+      let status
+      const rejected = await update({ db, body:{ id:1, nickname }, status: n => { status = n } })
+      assert.equal(status, 400)
+      assert.equal(rejected.code, 4001)
+      assert.deepEqual(await db.one('SELECT nickname FROM user WHERE id=1'), { nickname:'学员' })
       await assert.rejects(run('db/nickname/verify'), /utf8mb4/)
       await db.query('ALTER TABLE user ADD INDEX name_lookup(nickname)')
       await assert.rejects(run('db/nickname/up',confirm), /unsupported/i)
@@ -150,7 +156,6 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       assert.equal(JSON.parse(await run('db/nickname/up',confirm)).changed, false)
       assert.equal(JSON.parse(await run('db/verify')).verified, true)
       assert.deepEqual(await history(), initial)
-      const nickname = '𠮷 🚲'
       const saved = await update({ db, body:{ id:1, nickname } })
       assert.equal(saved.data.nickname, nickname)
       assert.equal((await users({ db, query:{ id:1 } })).data.nickname, nickname)

@@ -1,6 +1,7 @@
 import { accountSaveOptions, initializeAccount } from '../identity/account-initialization.js'
 import { AccountConflict, findUsername, writeAccountRow } from '../identity/account-conflict.js'
 import { replaceAccountRoles } from '../identity/role-assignment.js'
+import { nicknameValidator, validNickname } from '../identity/nickname.js'
 import { hashPassword, isId, now, passwordErrors, randomKey, roleNames } from '../identity/common.js'
 import { revokeUserSessions } from '../identity/auth.js'
 import { fail, integer, invalid, missing, string } from './contract.js'
@@ -53,6 +54,7 @@ export async function create(ctx) {
   if (errors.length) return weak(ctx, errors)
   if (await findUsername(db, body.username)) return conflict(ctx, 'username')
   try {
+    if (!await validNickname(db, optional(body.nickname))) return invalid(ctx, '昵称无效')
     const fields = await userFields(body)
     return await db.transaction(async tx => {
       const row = await insertUser(tx, fields, 'user', ids)
@@ -71,6 +73,7 @@ export async function batch(ctx) {
   const inputs = ctx.body.users
   if (!Array.isArray(inputs) || inputs.length < 1 || inputs.length > 100) return invalid(ctx, '用户数组长度必须在 1-100 之间')
   const operator = level(ctx.user.roles)
+  const acceptsNickname = nicknameValidator(ctx.db)
   const results = []
   let success = 0
   // Each row commits independently. Preserve input order even if validation fails.
@@ -89,6 +92,10 @@ export async function batch(ctx) {
     else if (await findUsername(ctx.db, username)) problem('用户名已存在')
     else {
       try {
+        if (!await acceptsNickname(optional(entry.nickname))) {
+          problem('昵称无效')
+          continue
+        }
         const fields = await userFields({ ...entry, username })
         const { id } = await ctx.db.transaction(tx => insertUser(tx, fields, role, ids), accountSaveOptions)
         results.push({ index, username, success: true, id })
@@ -148,6 +155,7 @@ export async function update(ctx) {
         if (errors.length) return weak(ctx, errors)
         changes.password_hash = passwordHash
       }
+      if (!await validNickname(tx, changes.nickname)) return invalid(ctx, '昵称无效')
       if (Object.keys(changes).length) {
         changes.updated_at = now()
         await writeAccountRow(tx, { email:changes.email, id }, 'UPDATE user SET ? WHERE id=?', [changes, id])

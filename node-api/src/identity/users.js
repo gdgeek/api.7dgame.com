@@ -4,6 +4,7 @@ import { replaceAccountRoles } from './role-assignment.js'
 import { error } from '../http.js'
 import { file } from '../assets/models.js'
 import { people, person } from './people.js'
+import { validNickname } from './nickname.js'
 import { accountData, updateProfile } from './profile.js'
 import { accessToken, revokeUserSessions } from './auth.js'
 import { enabled, hashPassword, isId, now, organizations, passwordErrors, randomKey, roleNames, secretMatches } from './common.js'
@@ -179,6 +180,7 @@ function mutate(action) {
       }
       if (!Object.hasOwn(ctx.body, 'nickname')) ctx.error(400, '缺乏 nickname 数据')
       const nickname = String(ctx.body.nickname ?? '').trim() || null
+      if (!await validNickname(db, nickname)) ctx.error(400, '用户资料无效')
       await db.query('UPDATE user SET nickname=? WHERE id=?', [nickname, id])
       await ensureUserInfo(db, id)
       return { success: true, data: { ...target, nickname, organizations: await organizations(db, id) } }

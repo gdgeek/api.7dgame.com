@@ -1,4 +1,5 @@
 import { accountSaveOptions } from './account-initialization.js'
+import { validNickname } from './nickname.js'
 import { file, fileById } from '../assets/models.js'
 import { isId, localDate, now, organizations, roleNames } from './common.js'
 import { sharedWritePhase } from './route-policy.js'
@@ -47,7 +48,7 @@ function invalid(ctx) {
 // request with the account snapshot taken earlier during authentication.
 async function profilePatch(ctx) {
   const { nickname, avatar_id, info } = ctx.body
-  if (nickname != null && (typeof nickname !== 'string' || [...nickname].length > 255)) invalid(ctx)
+  if (!await validNickname(ctx.db, nickname)) invalid(ctx)
   const changes = {}
   if (avatar_id !== undefined) {
     if (avatar_id != null && avatar_id !== '' &&
