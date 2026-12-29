@@ -1,3 +1,4 @@
+import { grantAccountRoles, replaceAccountRoles } from '../identity/role-assignment.js'
 import { hashPassword, isId, now, passwordErrors, randomKey, roleNames } from '../identity/common.js'
 import { revokeUserSessions } from '../identity/auth.js'
 import { fail, integer, invalid, missing, string } from './contract.js'
@@ -5,7 +6,6 @@ import { managed } from './queries.js'
 
 const levels = new Map([['root', 4], ['admin', 3], ['manager', 2], ['user', 1]])
 const level = roles => Math.max(0, ...roles.map(r => levels.get(r) ?? 0))
-const assigned = role => role === 'user' ? ['user'] : ['user', role]
 const optional = value => string(value).trim() || null
 const hasUser = (db, name) => db.one('SELECT id FROM user WHERE username=?', [name])
 
@@ -31,18 +31,10 @@ async function replaceOrganizations(db, id, ids) {
   for (const org of ids) await db.query('INSERT INTO user_organization(user_id,organization_id) VALUES (?,?)', [id, org])
 }
 
-async function grantRoles(db, id, roles, existing = []) {
-  for (const role of roles) {
-    if (existing.includes(role)) continue
-    await db.query('INSERT INTO auth_assignment(item_name,user_id,created_at) SELECT name,?,? FROM auth_item WHERE name=? AND type=1',
-      [String(id), now(), role])
-  }
-}
-
 async function insertUser(db, fields, role, ids = []) {
   const { insertId: id } = await db.query('INSERT INTO user SET ?', [fields])
   await db.query('INSERT INTO user_info(user_id) VALUES (?)', [id])
-  await grantRoles(db, id, assigned(role))
+  await grantAccountRoles(db, id, role)
   if (ids.length) await replaceOrganizations(db, id, ids)
   return { ...fields, id }
 }
@@ -165,9 +157,7 @@ export async function changeRole(ctx) {
       if (roles.includes('root')) return fail(ctx, 403, 2006, 'root 用户角色不可修改')
       if (level(roles) > operator) return fail(ctx, 403, 2004, '不能修改比自己角色级别高的用户')
       if (levels.get(role) > operator) return fail(ctx, 403, 2005, '不能赋予高于自己角色级别的角色')
-      const next = assigned(role)
-      await db.query("DELETE FROM auth_assignment WHERE user_id=? AND item_name IN ('manager','admin') AND item_name<>?", [String(id), role])
-      await grantRoles(db, id, next, roles)
+      const { roles: next } = await replaceAccountRoles(db, id, role, roles)
       return { code: 0, data: { ...target, roles: next } }
     })
   } catch {

@@ -8,7 +8,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { connect } from '../src/database.js'
 import { can } from '../src/identity/rbac.js'
+import { userRoutes } from '../src/identity/users.js'
 import { users } from '../src/management/queries.js'
+import { batch, changeRole, create } from '../src/management/commands.js'
 import { runConsole } from '../src/console/index.js'
 import { databasePlan } from '../src/console/schema.js'
 
@@ -128,5 +130,35 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     await db.query('ALTER TABLE user ADD UNIQUE INDEX username (username)')
     await db.query('ALTER TABLE snapshot DROP COLUMN space')
     await assert.rejects(run('db/verify'),/snapshot.space/)
+
+    await t.test('incomplete role configuration rolls back the failed account only', async () => {
+      const role = 'manager'
+      await db.query("INSERT INTO user (id,username) VALUES (3,'operator')")
+      await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('root','3')")
+      const user = { id:3, roles:['root'] }
+      const password = 'FixtureOnly!-' + randomBytes(12).toString('hex') + '7'
+      const statuses = []
+      const ctx = body => ({ db, body, user, status:code => statuses.push(code) })
+      const authorize = userRoutes['v1/person/auth']
+      const person = { ...ctx({ id:2, auth:role }), route:'v1/person/auth', env:{} }
+      // A permission with the role's name must not count as an existing role.
+      await db.query("UPDATE auth_item SET type=2 WHERE name='manager'")
+      await assert.rejects(authorize(person), /Missing role configuration/)
+      assert.deepEqual(await changeRole(ctx({ id:2, role })), { code:5000, message:'角色修改失败' })
+      assert.deepEqual(await db.query("SELECT item_name FROM auth_assignment WHERE user_id='2'"), [{ item_name:'admin' }])
+      const result = await batch(ctx({ users:[
+        { username:'missing_role', password, role }, { username:'valid_role', password, role:'user' },
+      ] }))
+      assert.equal(result.code, 0)
+      assert.deepEqual(result.data.results.map(row => [row.username, row.success]), [['missing_role', false], ['valid_role', true]])
+      assert.equal(await db.one("SELECT id FROM user WHERE username='missing_role'"), null)
+      const valid = await db.one("SELECT id FROM user WHERE username='valid_role'")
+      assert.deepEqual(await db.query("SELECT item_name FROM auth_assignment WHERE user_id=?", [String(valid.id)]), [{ item_name:'user' }])
+      await db.query("DELETE FROM auth_item WHERE name='user'")
+      await assert.rejects(authorize({ ...person, body:{ id:2, auth:'user' } }), /Missing role configuration/)
+      assert.deepEqual(await create(ctx({ username:'missing_base', password })), { code:5000, message:'创建用户失败' })
+      assert.equal(await db.one("SELECT id FROM user WHERE username='missing_base'"), null)
+      assert.deepEqual(statuses, [500, 500])
+    })
   } finally { await services.close() }
 })

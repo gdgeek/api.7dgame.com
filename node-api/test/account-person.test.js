@@ -8,7 +8,7 @@ import { jwtVerify } from 'jose'
 import { error } from '../src/http.js'
 import { verifyPassword } from '../src/identity/common.js'
 import { can } from '../src/identity/rbac.js'
-import { userRoutes } from '../src/identity/users.js'
+import { createAccount, userRoutes } from '../src/identity/users.js'
 
 const create = userRoutes['v1/person/create']
 const body = { username: 'new_local_person', password: 'Fixture-Only5' }
@@ -108,7 +108,7 @@ test('opt-in creation commits an ordinary user only after token signing succeeds
           },
           async query(sql, params) {
             pending.push({ table: sql.match(/^INSERT INTO (\w+)/)[1], sql, params })
-            return { insertId: 29 }
+            return { insertId: 29, affectedRows: 1 }
           },
         })
         inserts.push(...pending)
@@ -125,9 +125,21 @@ test('opt-in creation commits an ordinary user only after token signing succeeds
   assert.equal(inserts[0].params[0], body.username)
   assert.ok(await verifyPassword(body.password, inserts[0].params[1]))
   assert.deepEqual(inserts[1].params, [29])
-  assert.match(inserts[2].sql, /VALUES \('user',/)
+  assert.match(inserts[2].sql, /FROM auth_item WHERE name=\? AND type=1/)
+  assert.equal(inserts[2].params[2], 'user')
   assert.equal(inserts[2].params[0], '29')
   assert.equal(result.code, 20000)
   const { payload } = await jwtVerify(result.access_token, pair.publicKey, { algorithms: ['ES256'] })
   assert.equal(payload.uid, 29)
+})
+
+test('ordinary account creation fails if the base role was not written', async () => {
+  const db = {
+    async one() { return null },
+    async query(sql) {
+      if (sql.startsWith('INSERT INTO auth_assignment')) return { affectedRows: 0 }
+      return { insertId: 29, affectedRows: 1 }
+    },
+  }
+  await assert.rejects(createAccount(db, 'fixture', '!'), /Missing role configuration/)
 })

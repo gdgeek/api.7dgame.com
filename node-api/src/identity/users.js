@@ -1,3 +1,4 @@
+import { grantAccountRoles, replaceAccountRoles } from './role-assignment.js'
 import { error } from '../http.js'
 import { file } from '../assets/models.js'
 import { people, person } from './people.js'
@@ -138,7 +139,7 @@ export async function createAccount(db, username, passwordHash, wxOpenId = null)
     error(403, 'Account registration unavailable.')
   }
   await db.query('INSERT INTO user_info(user_id) VALUES(?)', [id])
-  await db.query("INSERT INTO auth_assignment(item_name,user_id,created_at) VALUES ('user',?,?)", [String(id), now()])
+  await grantAccountRoles(db, id, 'user')
   return { id, username }
 }
 
@@ -164,15 +165,11 @@ function admin(handler) {
   }
 }
 
-async function assign(ctx, db, id) {
+async function assign(ctx, db, id, roles) {
   const role = ctx.body.auth
   if (ctx.user.roles.includes('admin') && ['root', 'admin'].includes(role)) ctx.error(400, '权限不足')
   if (!['manager', 'admin', 'user'].includes(role)) ctx.error(400, '无效的权限')
-  await db.query("DELETE FROM auth_assignment WHERE user_id=? AND item_name IN ('admin','manager') AND item_name<>?", [String(id), role])
-  let success = 0
-  for (const name of new Set([role, 'user'])) {
-    success += (await db.query('INSERT IGNORE INTO auth_assignment(item_name,user_id,created_at) VALUES (?,?,?)', [name, String(id), now()])).affectedRows
-  }
+  const { success } = await replaceAccountRoles(db, id, role, roles)
   const rows = await db.query("SELECT i.name,i.type,a.user_id FROM auth_item i LEFT JOIN auth_assignment a ON a.item_name=i.name AND a.user_id=? WHERE i.name NOT LIKE '/%' ORDER BY i.name", [String(id)])
   const group = assigned => {
     const entries = rows.filter(item => !!item.user_id === assigned).map(item => [item.name, +item.type === 1 ? 'role' : 'permission'])
@@ -194,7 +191,7 @@ function mutate(action) {
       if (+id === +ctx.user.id && action !== 'auth') ctx.error(400, deleting ? '不能删除自己' : '不能修改自己')
       const roles = await roleNames(db, id)
       if (roles.includes('root')) ctx.error(400, deleting ? 'root用户不可删除' : 'root用户不可修改')
-      if (action === 'auth') return assign(ctx, db, id)
+      if (action === 'auth') return assign(ctx, db, id, roles)
       if (!ctx.user.roles.includes('root') && (roles.includes('admin') || (!deleting && roles.includes('manager')))) ctx.error(400, '权限不足')
       if (deleting) {
         await db.query('DELETE FROM user WHERE id=?', [id])
