@@ -2,22 +2,37 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { routes } from '../src/organizations.js'
 
-function fixture({ user = true, organization = true, role = 'user', memberships = [] } = {}) {
+function fixture({ user = true, organization = true, role = 'user', memberships = [], actor = 'admin', withdrawn } = {}) {
   const trace = []
+  const checks = []
   const db = {
     async transaction(work) {
       trace.push('begin')
       const response = await work({
         async one(sql, params) {
           trace.push(sql)
-          if (sql.includes('FROM user WHERE')) return user ? { id:params[0] } : null
+          if (sql.includes('WHERE name=')) return null
           return organization ? { id:+params[0], title:'Before', name:'group' } : null
         },
-        async query(sql) {
+        async query(sql, args) {
+          if (sql.startsWith('SELECT id,status FROM user WHERE id IN')) {
+            checks.push([sql, args])
+            return args[0].filter(id => id === 2 || user).map(id => ({ id, status:10 }))
+          }
+          if (sql.includes('WITH RECURSIVE ancestors')) {
+            checks.push([sql, args])
+            return args[0].filter(name => name.startsWith('organization.') ||
+              (name.startsWith('@restful/v1/organization/') && !name.endsWith('*')))
+              .filter(name => name !== withdrawn).map(name => ({ name, item_name:name }))
+          }
+          if (sql.includes('FROM auth_assignment') && args[0] === '2') {
+            checks.push([sql, args])
+            return [{ name:actor, item_name:actor }]
+          }
           trace.push(sql)
           if (sql.includes('FROM auth_assignment')) return [{ name:role, item_name:role }]
           if (sql.startsWith('SELECT organization_id')) return memberships.map(organization_id => ({ organization_id }))
-          return { affectedRows:1 }
+          return { affectedRows:1, insertId:8 }
         },
       })
       trace.push('commit')
@@ -33,8 +48,34 @@ function fixture({ user = true, organization = true, role = 'user', memberships 
     })
     return { status, ...result }
   }
-  return { trace, run }
+  return { trace, checks, run }
 }
+
+test('each local organization writer rechecks both grants before any change', async () => {
+  for (const action of ['create', 'update', 'bind-user', 'unbind-user']) {
+    const input = { id:3, name:'edited', title:'Title', user_id:1, organization_id:3 }
+    const membership = action.endsWith('-user')
+    const route = '@restful/v1/organization/' + action
+    const grant = 'organization.' + (membership ? 'bind-user' : action)
+    for (const withdrawn of [route, grant]) {
+      const { trace, checks, run } = fixture({ withdrawn })
+      assert.deepEqual(await run(action, input), { status:403, code:2003, message:'没有权限执行此操作' })
+      assert.deepEqual(checks[0][1], [membership ? [1, 2] : [2]])
+      assert.match(checks[0][0], membership ? /ORDER BY id FOR UPDATE$/ : /ORDER BY id FOR SHARE$/)
+      assert.match(checks[2][0], /LOCK IN SHARE MODE$/)
+      assert.ok(!trace.some(sql => /^(INSERT|DELETE|UPDATE)/.test(sql)))
+    }
+  }
+})
+
+test('membership uses the current actor rank even if their grants still apply', async () => {
+  for (const action of ['bind-user', 'unbind-user']) {
+    const { run, trace } = fixture({ actor:'manager', role:'admin' })
+    const result = await run(action, { user_id:4, organization_id:3 })
+    assert.equal(result.status, 403)
+    assert.ok(!trace.some(sql => sql.includes('user_organization')))
+  }
+})
 
 test('organization updates lock the target before applying the title', async () => {
   const { run, trace } = fixture()
@@ -54,11 +95,10 @@ test('binding holds the user and organization until the idempotent insert comple
   const input = { user_id:4, organization_id:2 }
   assert.deepEqual(await run('bind-user', input), { status:200, code:0, message:'ok', data:input })
   assert.equal(trace[0], 'begin')
-  assert.match(trace[1], /FROM user WHERE id=\? FOR UPDATE$/)
-  assert.match(trace[2], /FROM organization WHERE id=\? LOCK IN SHARE MODE$/)
-  assert.match(trace[3], /FROM auth_assignment .*LOCK IN SHARE MODE$/)
-  assert.match(trace[4], /INSERT INTO user_organization .*ON DUPLICATE KEY UPDATE/)
-  assert.equal(trace[5], 'commit')
+  assert.match(trace[1], /FROM organization WHERE id=\? LOCK IN SHARE MODE$/)
+  assert.match(trace[2], /FROM auth_assignment .*LOCK IN SHARE MODE$/)
+  assert.match(trace[3], /INSERT INTO user_organization .*ON DUPLICATE KEY UPDATE/)
+  assert.equal(trace[4], 'commit')
   const absent = fixture({ user:false, organization:false })
   const denied = await absent.run('bind-user', input)
   assert.equal(denied.status, 422)

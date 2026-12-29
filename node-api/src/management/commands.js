@@ -64,7 +64,7 @@ export async function create(ctx) {
   try {
     if (!await validNickname(db, optional(body.nickname))) return invalid(ctx, '昵称无效')
     const fields = await userFields(body)
-    return await actorWrite(ctx, 'create-user', async ({ db:tx }) => {
+    return await actorWrite(ctx, 'v1/plugin-user/create-user', async ({ db:tx }) => {
       const row = await insertUser(tx, fields, 'user', ids)
       return { code: 0, data: await managed(tx, row, ['user']) }
     }, { options:accountSaveOptions })
@@ -90,7 +90,7 @@ async function createBatchRow(ctx, entry, username, { ids, level, acceptsNicknam
   try {
     if (!await acceptsNickname(optional(entry.nickname))) return { error:'昵称无效' }
     const fields = await userFields({ ...entry, username })
-    return await actorWrite(ctx, 'batch-create-users', ({ db, user }) => {
+    return await actorWrite(ctx, 'v1/plugin-user/batch-create-users', ({ db, user }) => {
       if (roleLevel(role) > highestLevel(user.roles)) return { error:rankError }
       return insertUser(db, fields, role, ids)
     }, { options:accountSaveOptions, denied:status => ({ denied:status }) })

@@ -1,5 +1,6 @@
 import { now, isId } from './identity/common.js'
 import { managementRoutes } from './management/dispatch.js'
+import { actorWrite } from './management/actor.js'
 import { fail, stale } from './management/contract.js'
 import { targetRoles } from './identity/role-queries.js'
 import { matchesMemberships } from './management/organization-memberships.js'
@@ -32,12 +33,11 @@ function invalidMembership(ctx, user, organization) {
 }
 
 async function membership(ctx, bind) {
-  const { body, db } = ctx
+  const { body } = ctx
   if ([body.user_id, body.organization_id].some(v => v == null || v === '')) return fail(ctx, 400,4000,'缺少必要参数: user_id, organization_id')
   const uid = localId(body.user_id), org = localId(body.organization_id)
   if (!bind && (!uid || !org)) return invalidMembership(ctx, uid, org)
-  return db.transaction(async tx => {
-    const target = uid && await tx.one('SELECT id FROM user WHERE id=? FOR UPDATE', [uid])
+  return actorWrite(ctx, ctx.route, async ({ db:tx, user }, target) => {
     if (bind) {
       const organization = org && await tx.one('SELECT id FROM organization WHERE id=? LOCK IN SHARE MODE', [org])
       if (!target || !organization) return invalidMembership(ctx, target, organization)
@@ -46,7 +46,7 @@ async function membership(ctx, bind) {
     // Unbinding an absent account remains an idempotent success.
     if (!target) return ok(data)
     const { defined } = await targetRoles(tx, uid)
-    if (targetRestriction(ctx.user.roles, defined)) return fail(ctx, 403, 2003, '没有权限执行此操作')
+    if (targetRestriction(user.roles, defined)) return fail(ctx, 403, 2003, '没有权限执行此操作')
     if (!await matchesMemberships(tx, uid, body.expected_organization_ids)) return stale(ctx)
     if (bind) {
       await tx.query('INSERT INTO user_organization (user_id,organization_id) VALUES (?,?) ON DUPLICATE KEY UPDATE user_id=user_id',[uid,org])
@@ -54,11 +54,11 @@ async function membership(ctx, bind) {
       await tx.query('DELETE FROM user_organization WHERE user_id=? AND organization_id=?',[uid,org])
     }
     return ok(data)
-  })
+  }, { target:uid || undefined })
 }
 
 async function save(ctx, creating) {
-  const { body, db } = ctx
+  const { body } = ctx
   const title = typeof body.title === 'string' ? body.title.trim() : ''
   const name = typeof body.name === 'string' ? body.name.toLowerCase().trim() : ''
   const errors = {}
@@ -66,23 +66,25 @@ async function save(ctx, creating) {
   if (creating) {
     if ([...name].length > 64) errors.name = ['Name只能包含至多64个字符。']
     else if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) errors.name = [name ? 'Name是无效的。' : 'Name不能为空。']
-    // Yii validates uniqueness before INSERT. Avoid reserving an ID on a
-    // known duplicate, while still handling races at the unique index.
-    const occupied = ['Name的值"' + name + '"已经被占用了。']
-    if (!errors.name && await db.one('SELECT id FROM organization WHERE name=?',[name])) errors.name = occupied
-    if (Object.keys(errors).length) return invalid(ctx, errors)
-    try {
-      const { insertId } = await db.query('INSERT INTO organization (title,name,created_at,updated_at) VALUES (?,?,?,?)',[title,name,now(),now()])
-      return ok({id: insertId, title, name})
-    } catch (e) {
-      if (e.errno !== 1062) throw e
-      return invalid(ctx, { name:occupied })
-    }
+    return actorWrite(ctx, ctx.route, async ({ db }) => {
+      // Avoid reserving an ID for a known duplicate. The unique index
+      // still decides when competing transactions submit the same name.
+      const occupied = ['Name的值"' + name + '"已经被占用了。']
+      if (!errors.name && await db.one('SELECT id FROM organization WHERE name=?',[name])) errors.name = occupied
+      if (Object.keys(errors).length) return invalid(ctx, errors)
+      try {
+        const { insertId } = await db.query('INSERT INTO organization (title,name,created_at,updated_at) VALUES (?,?,?,?)',[title,name,now(),now()])
+        return ok({id: insertId, title, name})
+      } catch (e) {
+        if (e.errno !== 1062) throw e
+        return invalid(ctx, { name:occupied })
+      }
+    })
   }
   if (!['number','string'].includes(typeof body.id) || body.id === '') return fail(ctx, 400,4000,'缺少必要参数: id')
   const id = localId(body.id)
   if (!id) return fail(ctx, 404,4004,'组织不存在')
-  return db.transaction(async tx => {
+  return actorWrite(ctx, ctx.route, async ({ db:tx }) => {
     const row = await tx.one('SELECT id,title,name FROM organization WHERE id=? FOR UPDATE', [id])
     if (!row) return fail(ctx, 404,4004,'组织不存在')
     if (Object.keys(errors).length) return invalid(ctx, errors)

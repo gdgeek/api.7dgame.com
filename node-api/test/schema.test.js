@@ -257,6 +257,34 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       }), err => err === rollback)
     })
 
+    await t.test('organization writes require the current operator and the correct grant', async () => {
+      const rollback = new Error('discard organization edits')
+      await assert.rejects(db.transaction(async tx => {
+        const statuses = []
+        const ctx = { db:tx, user:{ id:2, roles:['admin'] }, env:{}, authorize:async () => true, status:n => statuses.push(n) }
+        const run = (action, body) => {
+          const route = 'v1/organization/' + action
+          return organizationRoutes[route]({ ...ctx, route, body })
+        }
+        const group = { title:'First', name:'first' }
+        const { data } = await run('create', group)
+        assert.equal((await run('create', group)).code, 4220)
+        const body = { id:data.id, title:'Next', name:'other', user_id:1, organization_id:data.id }
+        assert.deepEqual((await run('update', body)).data, { id:data.id, title:'Next', name:'first' })
+        body.title = 'Rejected'
+        await tx.query("DELETE FROM auth_assignment WHERE user_id='2'")
+        for (const action of ['create', 'update', 'bind-user', 'unbind-user']) {
+          await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES ('2',?)", ['@restful/v1/organization/' + action])
+          assert.equal((await run(action, body)).code, 2003)
+        }
+        assert.deepEqual(statuses, [422, 403, 403, 403, 403])
+        await tx.query('UPDATE user SET status=0 WHERE id=2')
+        await assert.rejects(run('update', body), { status:401 })
+        assert.deepEqual(await tx.query("SELECT title FROM organization WHERE name IN ('first','other')"), [{ title:'Next' }])
+        throw rollback
+      }), err => err === rollback)
+    })
+
     await t.test('all membership editors check the same locked set before changing data', async () => {
       const rollback = new Error('discard membership changes')
       await assert.rejects(db.transaction(async tx => {

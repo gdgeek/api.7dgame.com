@@ -11,11 +11,10 @@ export function actorDenied(ctx, status) {
   return fail(ctx, 403, 2003, '没有权限执行此操作')
 }
 
-// Hash before taking locks. Creation only needs a shared lock on the
-// operator. For a target write lock both accounts in numeric order.
-export function actorWrite(ctx, action, work, { target, options, denied = status => actorDenied(ctx, status) }) {
+// Commands without a target account can share the actor lock. Membership
+// and account writes lock both accounts once, in numeric order.
+export function actorWrite(ctx, route, work, { target, options, denied = status => actorDenied(ctx, status) } = {}) {
   if (!isId(ctx.user?.id)) return denied(401)
-  const route = 'v1/plugin-user/' + action
   const grants = localWriteGrants(ctx, route, managementPermission({ route }))
   const actor = +ctx.user.id
   const ids = target == null ? [actor] : [...new Set([actor, +target])].sort((a, b) => a - b)
@@ -26,10 +25,10 @@ export function actorWrite(ctx, action, work, { target, options, denied = status
     const { assigned:roles } = await targetRoles(db, actor)
     const current = { ...ctx, db, user:{ ...ctx.user, roles } }
     if (!await lockedGrants(current, grants)) return denied(403)
-    return work(current)
+    return work(current, target == null ? undefined : accounts.find(row => row.id === +target))
   }, options)
 }
 
 export function targetWrite(ctx, action, work, options) {
-  return actorWrite(ctx, action, work, { target:ctx.body.id, options })
+  return actorWrite(ctx, 'v1/plugin-user/' + action, work, { target:ctx.body.id, options })
 }
