@@ -210,3 +210,26 @@ test('SN management denies a stalled TLS handshake and an unfinished policy body
     }
   }
 })
+
+test('SN updates check access, then fields, then the record', async t => {
+  const env = { PLUGIN_ACCESS_CONFIG_BASE_URL: 'http://127.0.0.1:1' }
+  const data = { id:'sn-management', enabled:true, policy_version:1, access_scope:'root-only' }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ code:0, data }))
+  let role = 'user'
+  const db = {
+    query: async () => [{ item_name:role }],
+    transaction: t.mock.fn(work => work({ one:async () => null })),
+  }
+  const ctx = { env, db, params:{ id:7 }, header() {} }
+  const update = body => routes['v1/plugin-sn/update']({ ...ctx, body })
+  await assert.rejects(update({}), { status:401 })
+  ctx.user = { id:1, status:10 }
+  await assert.rejects(update({}), { status:403 })
+  role = 'root'
+  for (const body of [{}, { user_id:7 }, { enabled:1 }, { remark:42 }, { remark:'x'.repeat(501) }]) {
+    await assert.rejects(update(body), { status:400 })
+  }
+  assert.equal(db.transaction.mock.callCount(), 0)
+  await assert.rejects(update({ enabled:false }), { status:404 })
+  assert.equal(db.transaction.mock.callCount(), 1)
+})

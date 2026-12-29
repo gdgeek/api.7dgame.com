@@ -4,12 +4,13 @@ import { request, iamSecret, sharedWrite, sharedWritePhase } from './identity/pr
 
 const open = new Set(['health/index', 'storage/file', 'swagger/index', 'swagger/json-schema', 'v1/domain/info',
   'v1/system/deployment', 'v1/phototype/by-type', 'v1/token/index',
+  // These retired guest handlers only return the mini-program registration notice.
+  'v1/plugin-user/check-invitation', 'v1/plugin-user/register-send-code', 'v1/plugin-user/register',
   'v1/password/request-reset', 'v1/password/verify-code', 'v1/password/reset'])
 const guardedByHandler = new Set(['v1/plugin/verify-token', 'v1/tools/user-linked-status',
   ...['properties','property-options','add-property','remove-property','property-usage','delete-property-globally',
     'global-property-options','by-property','by-property-scene','all','all-scene','organization','organization-scene']
     .map(action => 'v1/verse/' + action)])
-const guestPlugin = ['check-invitation','register-send-code','register']
 const integrated = ['users','create-user','batch-create-users','update-user','delete-user','change-role',
   'invitations','create-invitation','delete-invitation','invitation-records']
 const sharedReads = new Set(['v1/plugin-user/users', 'v1/plugin-user/invitations',
@@ -82,8 +83,6 @@ export async function guard(ctx) {
   // WeChat mini endpoints authenticate a short-lived scene in the handler.
   // The browser must additionally present its own key and exact issuing origin.
   if (open.has(route) || ['auth','wechat','internal-identity','task51-stage-b'].includes(controller)) return
-  // The controller's guest exception does not skip mdm's independent permission filter.
-  if (controller === 'plugin-user' && guestPlugin.includes(action)) ctx.error(403,'需要登录')
   ctx.user = await authenticate(ctx)
   if (route === 'v1/subtitle/snapshot-file') return
   if (!ctx.user) {

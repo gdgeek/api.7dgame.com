@@ -1,8 +1,7 @@
-import { randomBytes, randomInt } from 'node:crypto'
-import { hashPassword, isId, now, organizations, passwordErrors, randomKey, roleNames, secretMatches } from './identity/common.js'
+import { randomBytes } from 'node:crypto'
+import { hashPassword, isId, now, organizations, passwordErrors, randomKey, registrationDisabled, roleNames } from './identity/common.js'
 import { requireCredentials, revokeUserSessions } from './identity/auth.js'
 import { forwardSharedWrite, proxyLifecycle, sharedWrite } from './identity/provider.js'
-import { deliver, mailBody, validEmail } from './identity/mail.js'
 
 const levels = new Map([['root', 4], ['admin', 3], ['manager', 2], ['user', 1]])
 const level = roles => Math.max(0, ...roles.map(r => levels.get(r) ?? 0))
@@ -11,7 +10,6 @@ const string = value => typeof value === 'string' ? value : ''
 const optional = value => string(value).trim() || null
 const integer = value => ['string', 'number'].includes(typeof value) ? Number.parseInt(value, 10) || 0 : 0
 const hasUser = (db, name) => db.one('SELECT id FROM user WHERE username=?', [name])
-const hasEmail = (db, email) => db.one('SELECT id FROM user WHERE email=?', [email])
 
 function fail(ctx, status, code, message, extra = {}) {
   ctx.status(status)
@@ -288,93 +286,9 @@ async function revokeInvitation(ctx) {
   return count ? { code: 0, message: '邀请已撤销' } : fail(ctx, 404, 4004, '邀请码不存在或已过期')
 }
 
-function invitationError(invite, checkQuota = true) {
-  if (invite.quota == null) return '邀请码不存在或已过期'
-  if (!(Number(invite.expiresAt) > now())) return '邀请码已过期'
-  if (checkQuota && !(Number(invite.remaining) > 0)) return '邀请名额已用完'
-}
-
-async function check(ctx) {
-  const data = await ctx.redis.hgetall('invite:' + string(ctx.query.code))
-  const reason = invitationError(data)
-  return reason ? { valid: false, reason } : { valid: true, remaining: +data.remaining, expiresAt: +data.expiresAt }
-}
-
 async function records(ctx) {
   return ctx.db.query(`SELECT ir.id,ir.invite_code,ir.inviter_id,ir.invitee_id,ir.created_at,u.username,u.email
     FROM invitation_record ir JOIN user u ON u.id=ir.invitee_id WHERE ir.invite_code=? ORDER BY ir.created_at DESC`, [string(ctx.query.code)])
-}
-
-async function registrationCode(ctx) {
-  const { body, redis } = ctx
-  if (!string(body.inviteCode) || !string(body.email)) return invalid(ctx, '邀请码和邮箱不能为空')
-  if (!validEmail(body.email)) return invalid(ctx, '邮箱格式无效')
-  const email = body.email.trim().toLowerCase()
-  const problem = invitationError(await redis.hgetall('invite:' + body.inviteCode))
-  if (problem) return invalid(ctx, problem)
-  if (await hasEmail(ctx.db, email)) return conflict(ctx, '该邮箱已注册')
-  const rateKey = 'register:rate:' + email
-  if (!await redis.set(rateKey, 1, 'EX', 60, 'NX')) {
-    return fail(ctx, 429, 4003, '发送过于频繁，请 ' + await redis.ttl(rateKey) + ' 秒后再试')
-  }
-  const code = String(randomInt(1000000)).padStart(6, '0')
-  const codeKey = 'register:code:' + email
-  const data = JSON.stringify({ code, created_at: now() })
-  await redis.setex(codeKey, 900, data)
-  if (!await deliver(ctx, email, mailBody(code, {}, false))) {
-    await redis.eval("if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) end", 1, codeKey, data)
-    return fail(ctx, 500, 5000, '邮件发送失败，请稍后重试')
-  }
-  return { code: 0, message: '验证码已发送到您的邮箱' }
-}
-
-async function register(ctx) {
-  const { body, redis, db } = ctx
-  const { inviteCode, username, password, verificationCode } = body
-  if (![inviteCode, username, password, body.email, verificationCode].every(string)) return invalid(ctx, '所有字段均为必填')
-  const email = body.email.trim().toLowerCase()
-  const inviteKey = 'invite:' + inviteCode
-  const invite = await redis.hgetall(inviteKey)
-  const reason = invitationError(invite, false)
-  if (reason) return invalid(ctx, reason)
-  const codeKey = 'register:code:' + email
-  const data = await redis.get(codeKey)
-  if (!data) return invalid(ctx, '验证码已过期或未发送，请重新获取')
-  let code
-  try { code = JSON.parse(data)?.code } catch {}
-  if (!secretMatches(code, verificationCode)) return invalid(ctx, '邮箱验证码不正确')
-  if (await hasUser(db, username)) return conflict(ctx, '用户名已存在')
-  if (await hasEmail(db, email)) return conflict(ctx, '该邮箱已注册')
-  const errors = passwordErrors(password, { username, email })
-  if (errors.length) return weak(ctx, errors)
-  const fields = await userFields({ username, password, email })
-  const reserved = await redis.eval(`
-    if redis.call('GET',KEYS[2]) ~= ARGV[1] then return -2 end
-    if redis.call('HGET',KEYS[1],'creatorId') ~= ARGV[2] or tonumber(redis.call('HGET',KEYS[1],'expiresAt') or '0') <= tonumber(ARGV[3]) then return -1 end
-    if tonumber(redis.call('HGET',KEYS[1],'remaining') or '0') <= 0 then return 0 end
-    redis.call('HINCRBY',KEYS[1],'remaining',-1)
-    return 1`, 2, inviteKey, codeKey, data, invite.creatorId ?? '', now())
-  if (reserved === -2) return invalid(ctx, '验证码已过期或未发送，请重新获取')
-  if (reserved === -1) return invalid(ctx, '邀请码已过期')
-  if (!reserved) return invalid(ctx, '邀请名额已用完')
-  let user
-  try {
-    user = await db.transaction(async tx => {
-      const created = await insertUser(tx, fields, 'user')
-      await tx.query('INSERT INTO invitation_record(invite_code,inviter_id,invitee_id,created_at) VALUES (?,?,?,?)',
-        [inviteCode, +invite.creatorId, created.id, fields.created_at])
-      return created
-    })
-  } catch {
-    await redis.eval(`
-      if redis.call('HGET',KEYS[1],'createdAt') == ARGV[1] and redis.call('HGET',KEYS[1],'creatorId') == ARGV[2] then
-        redis.call('HINCRBY',KEYS[1],'remaining',1)
-      end`, 1, inviteKey, invite.createdAt ?? '', invite.creatorId ?? '')
-    return fail(ctx, 500, 5000, '注册失败')
-  }
-  await redis.eval("if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) end", 1, codeKey, data)
-  ctx.status(201)
-  return { code: 0, message: '注册成功', data: { id: user.id, username, email, roles: ['user'] } }
 }
 
 function action(name, handler, permission = null, lifecycle = false) {
@@ -405,7 +319,7 @@ export const routes = {
   'v1/plugin-user/create-invitation': action('create-invitation', invite, 'manage-invitations', true),
   'v1/plugin-user/delete-invitation': action('delete-invitation', revokeInvitation, 'manage-invitations', true),
   'v1/plugin-user/invitation-records': action('invitation-records', records, 'manage-invitations', true),
-  'v1/plugin-user/check-invitation': action('check-invitation', check, null, true),
-  'v1/plugin-user/register-send-code': action('register-send-code', registrationCode, null, true),
-  'v1/plugin-user/register': action('register', register, null, true)
+  'v1/plugin-user/check-invitation': registrationDisabled,
+  'v1/plugin-user/register-send-code': registrationDisabled,
+  'v1/plugin-user/register': registrationDisabled
 }

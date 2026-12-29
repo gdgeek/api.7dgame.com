@@ -122,6 +122,7 @@ export async function changeTag(ctx, adding, legacy = false) {
     return { success: true, message: 'success' }
   }
   const id = legacy ? ctx.body?.verse_id : positive(ctx, ctx.params.id, 'verse_id')
+  if (!legacy && ctx.query.tags_id === undefined) ctx.error(400, '缺少参数：tags_id')
   const tagId = legacy ? ctx.body?.tags_id : positive(ctx, ctx.query.tags_id, 'tags_id')
   // guard() already checked the dedicated verse-tags permission used by
   // VerseTagsController. Only VerseController also checks metadata access.

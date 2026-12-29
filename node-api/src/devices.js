@@ -203,6 +203,11 @@ async function manage(ctx, action) {
   if (action === 'view') return view(ctx.db, positive(params.id,'id'), true)
   if (!body || typeof body !== 'object' || Array.isArray(body)) error(400, 'A JSON object is required.')
   const fields = Object.keys(body)
+  if (action === 'update') {
+    if (!fields.length || fields.some(k => !['enabled','remark'].includes(k))) error(400, 'Only enabled and remark may be changed.')
+    if ('enabled' in body && typeof body.enabled !== 'boolean') error(400,'Enabled must be a boolean.')
+    if ('remark' in body) body.remark = remark(body.remark)
+  }
   return ctx.db.transaction(async db => {
     // Yii binds an already serialized string to a JSON column. Keep that
     // representation so old and new readers see the same audit context.
@@ -235,9 +240,6 @@ async function manage(ctx, action) {
       const row = await db.one('SELECT * FROM device_sn WHERE id=? FOR UPDATE',[id])
       if (!row) error(404, 'SN not found.')
       if (action === 'update') {
-        if (!fields.length || fields.some(k => !['enabled','remark'].includes(k))) error(400, 'Only enabled and remark may be changed.')
-        if ('enabled' in body && typeof body.enabled !== 'boolean') error(400,'Enabled must be a boolean.')
-        if ('remark' in body) body.remark = remark(body.remark)
         if (row.user_id === null && 'enabled' in body) error(409,'This SN is permanently revoked because its account was deleted.')
         if (body.enabled) await account(db, row.user_id)
         await db.query('UPDATE device_sn SET ?,updated_at=UTC_TIMESTAMP() WHERE id=?',[body,id])

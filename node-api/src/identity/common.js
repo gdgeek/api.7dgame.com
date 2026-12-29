@@ -1,6 +1,12 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import bcrypt from 'bcryptjs'
 
+// Keep old bookmarks and clients on a stable error without dispatching a write.
+export function registrationDisabled(ctx) {
+  ctx.status(403)
+  return { code: 'FEATURE_DISABLED', feature: 'web-registration', message: '请通过微信小程序完成注册' }
+}
+
 export const now = () => Math.floor(Date.now() / 1000)
 export const localDate = seconds => new Date((Number(seconds) + 8 * 3600) * 1000).toISOString().slice(0, 19).replace('T', ' ')
 export const randomKey = (bytes = 24) => randomBytes(bytes).toString('base64url')

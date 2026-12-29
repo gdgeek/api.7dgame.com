@@ -10,7 +10,7 @@ const token = 'Fixture-WeChat-scan'
 const row = { token, openid:'local', id:1, user_id:23 }
 const action = name => wechatRoutes['v1/wechat/' + name]
 
-test('ambiguous, dangling, inactive and case-folded WeChat credentials cannot mint or bind a session', async () => {
+test('ambiguous, dangling, inactive and case-folded WeChat credentials cannot mint a session', async () => {
   for (const [wechat, wx] of [
     [[row], [row]], [[], [row, { ...row, user_id:24 }]],
     [[{ ...row, token:token.toLowerCase() }], []], [[row], []], [[], [row]],
@@ -27,9 +27,7 @@ test('ambiguous, dangling, inactive and case-folded WeChat credentials cannot mi
     }
     const ctx = { env, error, db, req:{headers:{}}, query:{token}, body:{token, username:'local', password:'Example!92'} }
     assert.deepEqual(await action('refresh')(ctx), {success:false,message:'pending'})
-    for (const name of ['login','register']) {
-      await assert.rejects(action(name)(ctx), {status:400, message:'no wechat'})
-    }
+    await assert.rejects(action('login')(ctx), {status:400, message:'no wechat'})
   }
 })
 

@@ -4,6 +4,12 @@
 
 运行时从环境读取 MySQL、Redis、JWT 与 Identity 设置。健康接口返回实际构建提交和运行时。检查部署时请核对登录码协议、Redis 库号、角色及 SN 策略。运行 npm run preflight 只执行只读检查。安装、测试和数据库命令见[主说明](../README.md)和[数据库文档](DATABASE.md)。
 
+## 注册与旧客户端
+
+自助注册统一通过微信小程序完成。只有已开放注册的试用站点可以发起注册，浏览器和手机都要确认。公众号扫码仍支持已有账号登录。管理员开户、邀请历史与撤销不受影响。
+
+旧网页入口 `POST /v1/wechat/register`、`POST /v1/plugin-user/register`、`POST /v1/plugin-user/register-send-code` 和 `GET /v1/plugin-user/check-invitation` 固定返回 HTTP 403 和 `FEATURE_DISABLED`，其中 `feature` 为 `web-registration`。这些请求不会发送验证码、创建账号或转交旧服务。
+
 ## 共享用户表的分阶段切换
 
 `IDENTITY_SHARED_WRITE_PHASE` 未设置或为 `off` 时沿用原流程。相同阶段需要同步配置两台主 API 和 Identity。

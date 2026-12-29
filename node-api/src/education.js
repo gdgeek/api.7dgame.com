@@ -7,7 +7,7 @@ import { serialize, filterFields } from './scenes/models.js'
 import { create } from './scenes/writes.js'
 
 const models = {
-  'edu-school': { fields: ['name','image_id','info','principal_id'], timestamps: true },
+  'edu-school': { fields: ['name','image_id','info','principal_id'], required: ['name'], timestamps: true },
   'edu-class': { fields: ['name','image_id','info','school_id'], required: ['school_id'], timestamps: true },
   group: { fields: ['name','image_id','info','description'], timestamps: true },
   'edu-student': { fields: ['user_id','class_id'], required: ['user_id','class_id'] },

@@ -1,9 +1,6 @@
 import { usesOwnerGuard } from './wechat-history.js'
-import { phpJson } from '../format.js'
 import { issue } from './auth.js'
-import { hashPassword, localDate, now, passwordErrors, randomKey } from './common.js'
-import { proxyLifecycle } from './provider.js'
-import { createAccount } from './users.js'
+import { localDate, now, randomKey, registrationDisabled } from './common.js'
 
 const appId = env => env.WECHAT_APP_ID && env.WECHAT_APP_ID !== '0' ? env.WECHAT_APP_ID : env.WECHAT_APPID
 
@@ -82,75 +79,32 @@ async function qr(ctx) {
   return { qrcode: { url, ticket }, token: scene, lifetime }
 }
 
-async function find(db, env, value, lock) {
-  const suffix = lock ? ' FOR UPDATE' : ''
+async function find(db, env, value) {
   // The legacy wx index is non-unique, and both tables can use a
   // case-insensitive collation. A credential must have exactly one owner.
   let record
   const tables = await usesOwnerGuard(db, env) ? ['wechat'] : ['wechat', 'wx']
   for (const table of tables) {
-    const rows = await db.query('SELECT * FROM ' + table + ' WHERE token=? LIMIT 2' + suffix, [value])
+    const rows = await db.query('SELECT * FROM ' + table + ' WHERE token=? LIMIT 2', [value])
     if (!rows.length) continue
     if (record || rows.length !== 1 || rows[0].token !== value) return
     record = { table, row: rows[0] }
   }
   if (!record) return
   if (record.row.user_id != null) {
-    record.user = await db.one('SELECT id FROM user WHERE id=? AND status=10' + suffix, [record.row.user_id])
+    record.user = await db.one('SELECT id FROM user WHERE id=? AND status=10', [record.row.user_id])
     // A dangling or disabled binding is not available for re-registration.
     if (!record.user) return
   }
   return record
 }
 
-function available(ctx, record) {
-  if (!record) ctx.error(400, 'no wechat')
-  if (record.user) ctx.error(400, 'already registered,' + record.user.id)
-  if (record.table === 'wechat' && !record.row.openid?.trim()) {
-    ctx.error(400, phpJson({ openid: ['Openid不能为空。'] }))
-  }
-}
-
-const duplicate = username => ['Username的值"' + username + '"已经被占用了。']
-async function validateRegistration(ctx, username, password) {
-  const errors = {}
-  if ([...username].length > 255) errors.username = ['Username只能包含至多255个字符。']
-  else if (!username.trim()) errors.username = ['Username不能为空。']
-  else if (await ctx.db.one('SELECT id FROM user WHERE username=?', [username])) errors.username = duplicate(username)
-  const policy = passwordErrors(password, { username })
-  if (policy.length) errors.password = policy
-  if (Object.keys(errors).length) ctx.error(400, phpJson(errors))
-}
-
 function resolve(action) {
   return async ctx => {
     const off = disabled(ctx)
     if (off) return off
-    if (action === 'register') {
-      const response = await proxyLifecycle(ctx, 'register', '/v1/wechat/register')
-      if (response) return response
-    }
     const value = action === 'refresh' ? ctx.query.token : ctx.body.token
     if (typeof value !== 'string' || !value || value === '0') ctx.error(400, 'token is required')
-    if (action === 'register') {
-      const { username, password } = ctx.body
-      if (typeof username !== 'string' || !username || username === '0') ctx.error(400, 'username is required')
-      if (typeof password !== 'string' || !password || password === '0') ctx.error(400, 'password is required')
-      available(ctx, await find(ctx.db, ctx.env, value))
-      await validateRegistration(ctx, username, password)
-      const hash = await hashPassword(password)
-      return ctx.db.transaction(async db => {
-        const record = await find(db, ctx.env, value, true)
-        available(ctx, record)
-        if (await db.one('SELECT id FROM user WHERE username=?', [username])) ctx.error(400, phpJson({ username: duplicate(username) }))
-        const openid = record.row.wx_openid
-        const user = await createAccount(db, username, hash, openid && openid !== '0' ? openid : null)
-        await db.query(record.table === 'wechat' ? 'UPDATE wechat SET user_id=?,updated_at=NOW() WHERE id=?' : 'UPDATE wx SET user_id=? WHERE id=?', [user.id, record.row.id])
-        // Do not commit a new binding if signing or writing the session fails.
-        const token = await issue(ctx, user, { captureRequest: false })
-        return { success: true, message: 'register', uid: user.id, token }
-      })
-    }
     const record = await find(ctx.db, ctx.env, value)
     if (action === 'refresh') return record
       ? { success: true, message: record.user ? 'signin' : 'signup', token: value }
@@ -163,5 +117,5 @@ function resolve(action) {
 
 export const wechatRoutes = {
   'v1/token/index': ticket, 'v1/wechat/qrcode': qr,
-  'v1/wechat/refresh': resolve('refresh'), 'v1/wechat/login': resolve('login'), 'v1/wechat/register': resolve('register'),
+  'v1/wechat/refresh': resolve('refresh'), 'v1/wechat/login': resolve('login'), 'v1/wechat/register': registrationDisabled,
 }

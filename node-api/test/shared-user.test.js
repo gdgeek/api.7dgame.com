@@ -292,7 +292,7 @@ test('access read permission requires explicit approval by both services', async
   await assert.rejects(authorize(ctx, 'organization.list'), { status: 503 })
 })
 
-test('shared invitations retain local reads and reject guest writes even with legacy proxy settings', async t => {
+test('shared invitations retain local reads even with legacy proxy settings', async t => {
   const { ctx, call, requests } = fixture(t)
   delete ctx.req.headers['x-identity-lifecycle-proxy']
   Object.assign(ctx.env, {
@@ -305,9 +305,6 @@ test('shared invitations retain local reads and reject guest writes even with le
     ctx.env.IDENTITY_SHARED_WRITE_PHASE = phase
     assert.deepEqual(await call('GET', '/v1/plugin-user/invitations'), [])
     assert.deepEqual(await call('GET', '/v1/plugin-user/invitation-records'), [{ id: 5 }])
-    for (const action of ['check-invitation', 'register-send-code', 'register']) {
-      await assert.rejects(call(action === 'check-invitation' ? 'GET' : 'POST', '/v1/plugin-user/' + action), { status: 403 })
-    }
     assert.equal(requests.length, 0)
     await call('POST', '/v1/plugin-user/create-invitation', { quota: 1 })
     assert.equal(requests.pop().url, 'https://identity.example.test/internal/shared-user/execute')
@@ -317,17 +314,39 @@ test('shared invitations retain local reads and reject guest writes even with le
   assert.equal(requests.pop().url, 'https://identity.example.test/v1/plugin-user/invitations')
 })
 
-test('shared password, email and enabled WeChat registration reject proxy loops and never write locally', async t => {
+test('retired registration routes never call a provider, read invitations or write accounts', async t => {
+  const { ctx, call, requests } = fixture(t)
+  delete ctx.req.headers['x-identity-lifecycle-proxy']
+  Object.assign(ctx.env, {
+    IDENTITY_ACCOUNT_LIFECYCLE_PROVIDER: 'identity', IDENTITY_ACCOUNT_LIFECYCLE_ENABLED: '1',
+    IDENTITY_ACCOUNT_INVITATION_ENABLED: '1', WECHAT_APP_ID: 'fixture', WECHAT_TOKEN: 'fixture', WECHAT_SECRET: 'fixture',
+  })
+  for (const phase of ['off', 'accounts', 'access']) for (const flag of ['0', '1']) {
+    ctx.env.IDENTITY_SHARED_WRITE_PHASE = phase
+    ctx.env.ENABLE_WECHAT_LOGIN = flag
+    for (const [method, path] of [
+      ['GET', '/v1/plugin-user/check-invitation'], ['POST', '/v1/plugin-user/register-send-code'],
+      ['POST', '/v1/plugin-user/register'], ['POST', '/v1/wechat/register'],
+    ]) {
+      ctx.responseStatus = 200
+      Object.assign(ctx, match(method, path))
+      await guard(ctx)
+      const result = await call(method, path, { token: 'fixture', username: 'local', password: 'Example!92' })
+      assert.equal(ctx.responseStatus, 403)
+      assert.deepEqual(result, { code: 'FEATURE_DISABLED', feature: 'web-registration', message: '请通过微信小程序完成注册' })
+    }
+  }
+  assert.equal(ctx.db.transaction.mock.callCount(), 0)
+  assert.equal(requests.length, 0)
+})
+
+test('shared password and email reject proxy loops and never write locally', async t => {
   const { ctx, call, response, requests } = fixture(t)
-  const register = '/v1/wechat/register'
-  ctx.env.ENABLE_WECHAT_LOGIN = '0'
-  assert.equal((await call('POST', register)).code, 'FEATURE_DISABLED')
-  Object.assign(ctx.env, { ENABLE_WECHAT_LOGIN: '1', WECHAT_APP_ID: 'fixture', WECHAT_TOKEN: 'fixture', WECHAT_SECRET: 'fixture' })
   response.data = { code: 'ACCOUNT_LIFECYCLE_DISABLED' }
   response.status = 404
   ctx.env.IDENTITY_SHARED_WRITE_TIMEOUT_MS = '25000'
   const timeout = t.mock.method(AbortSignal, 'timeout')
-  for (const path of ['/v1/password/change', '/v1/password/reset', '/v1/email/verify', '/v1/email/unbind', register]) {
+  for (const path of ['/v1/password/change', '/v1/password/reset', '/v1/email/verify', '/v1/email/unbind']) {
     ctx.req.headers['x-identity-lifecycle-proxy'] = '1'
     await assert.rejects(call('POST', path), { status: 503 })
     delete ctx.req.headers['x-identity-lifecycle-proxy']
