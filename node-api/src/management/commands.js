@@ -3,15 +3,15 @@ import { deleteLockedAccount } from '../identity/account-deletion.js'
 import { contributorConflict } from '../identity/contributor-policy.js'
 import { AccountConflict, findUsername, writeAccountRow } from '../identity/account-conflict.js'
 import { replaceAccountRoles } from '../identity/role-assignment.js'
+import { targetRoles } from '../identity/role-queries.js'
 import { nicknameValidator, validNickname } from '../identity/nickname.js'
-import { hashPassword, isId, now, passwordErrors, randomKey, roleNames } from '../identity/common.js'
+import { hashPassword, isId, now, passwordErrors, randomKey } from '../identity/common.js'
 import { revokeUserSessions } from '../identity/auth.js'
 import { fail, integer, invalid, missing, string } from './contract.js'
 import { addMemberships, organizationsExist, replaceMemberships } from './organization-memberships.js'
 import { managed } from './queries.js'
+import { highestLevel, roleLevel, targetRestriction } from './role-policy.js'
 
-const levels = new Map([['root', 4], ['admin', 3], ['manager', 2], ['user', 1]])
-const level = roles => Math.max(0, ...roles.map(r => levels.get(r) ?? 0))
 const optional = value => string(value).trim() || null
 const conflict = (ctx, field) => fail(ctx, 409, 4002, field === 'username' ? '用户名已存在' : '用户名或邮箱已存在')
 const weak = (ctx, errors) => fail(ctx, 400, 4003, '密码不符合要求', { errors })
@@ -74,7 +74,7 @@ export async function batch(ctx) {
   if (!Array.isArray(ids)) return ids
   const inputs = ctx.body.users
   if (!Array.isArray(inputs) || inputs.length < 1 || inputs.length > 100) return invalid(ctx, '用户数组长度必须在 1-100 之间')
-  const operator = level(ctx.user.roles)
+  const operator = highestLevel(ctx.user.roles)
   const acceptsNickname = nicknameValidator(ctx.db)
   const results = []
   let success = 0
@@ -89,8 +89,8 @@ export async function batch(ctx) {
     }
     const errors = passwordErrors(entry.password, { username, email: optional(entry.email) })
     if (errors.length) problem(errors.join('；'))
-    else if (!levels.has(role) || role === 'root') problem('角色无效或不允许分配 root')
-    else if (levels.get(role) > operator) problem('不能分配高于自身的角色')
+    else if (!roleLevel(role) || role === 'root') problem('角色无效或不允许分配 root')
+    else if (roleLevel(role) > operator) problem('不能分配高于自身的角色')
     else if (await findUsername(ctx.db, username)) problem('用户名已存在')
     else {
       try {
@@ -125,6 +125,15 @@ function profileChanges(body, current) {
   return changes
 }
 
+async function targetAccess(ctx, db, id, { preflight = false, assigning = false } = {}) {
+  const roles = await targetRoles(db, id, { preflight })
+  switch (targetRestriction(ctx.user.roles, roles.defined)) {
+    case 'root': return { denial:fail(ctx, 403, 2006, assigning ? 'root 用户角色不可修改' : 'root 用户不可修改或删除') }
+    case 'higher': return { denial:fail(ctx, 403, 2004, '不能修改比自己角色级别高的用户') }
+  }
+  return roles
+}
+
 export async function update(ctx) {
   const { body, db } = ctx
   if (!isId(body.id)) return missing(ctx)
@@ -132,8 +141,10 @@ export async function update(ctx) {
   // and recheck the account and organizations once the transaction starts.
   let passwordHash
   if (body.password) {
-    const row = await db.one('SELECT username,email FROM user WHERE id=?', [body.id])
+    const row = await db.one('SELECT id,username,email FROM user WHERE id=?', [body.id])
     if (!row) return missing(ctx)
+    const { denial } = await targetAccess(ctx, db, row.id, { preflight:true })
+    if (denial) return denial
     const ids = await organizationIds(ctx)
     if (!Array.isArray(ids)) return ids
     const errors = passwordErrors(body.password, row)
@@ -145,6 +156,8 @@ export async function update(ctx) {
       const current = await tx.one(
         'SELECT id,username,nickname,email,status,created_at,updated_at FROM user WHERE id=? FOR UPDATE', [body.id])
       if (!current) return missing(ctx)
+      const { denial, assigned } = await targetAccess(ctx, tx, current.id)
+      if (denial) return denial
       const ids = await organizationIds(ctx, { updating: true, tx })
       if (ids !== null && !Array.isArray(ids)) return ids
       if (!passwordHash && ids === null && !editable.some(key => Object.hasOwn(body, key))) {
@@ -164,7 +177,7 @@ export async function update(ctx) {
         await tx.query('INSERT INTO user_info(user_id) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM user_info WHERE user_id=?)', [id, id])
       }
       if (ids !== null) await replaceMemberships(tx, id, ids)
-      const data = await managed(tx, { ...current, ...changes })
+      const data = await managed(tx, { ...current, ...changes }, assigned)
       if (passwordHash) await revokeUserSessions({ ...ctx, db: tx }, id)
       return { code: 0, data }
     }, accountSaveOptions)
@@ -181,6 +194,8 @@ export async function remove(ctx) {
   return ctx.db.transaction(async db => {
     const target = await db.one('SELECT id FROM user WHERE id=? FOR UPDATE', [id])
     if (!target) return missing(ctx)
+    const { denial } = await targetAccess(ctx, db, target.id)
+    if (denial) return denial
     if (!await deleteLockedAccount(db, target.id)) return fail(ctx, 409, contributorConflict.code, contributorConflict.message)
     return { code: 0, message: '删除成功' }
   }, accountSaveOptions)
@@ -188,19 +203,17 @@ export async function remove(ctx) {
 
 export async function changeRole(ctx) {
   const { id, role } = ctx.body
-  if (!levels.has(role)) return invalid(ctx, '无效的角色，有效值: root, admin, manager, user')
+  if (!roleLevel(role)) return invalid(ctx, '无效的角色，有效值: root, admin, manager, user')
   if (role === 'root') return invalid(ctx, '不允许通过此接口分配 root 角色')
   if (!isId(id)) return missing(ctx)
   try {
     return await ctx.db.transaction(async db => {
       const target = await db.one('SELECT id,username,email,status,created_at,updated_at FROM user WHERE id=? FOR UPDATE', [id])
       if (!target) return missing(ctx)
-      const roles = await roleNames(db, id)
-      const operator = level(ctx.user.roles)
-      if (roles.includes('root')) return fail(ctx, 403, 2006, 'root 用户角色不可修改')
-      if (level(roles) > operator) return fail(ctx, 403, 2004, '不能修改比自己角色级别高的用户')
-      if (levels.get(role) > operator) return fail(ctx, 403, 2005, '不能赋予高于自己角色级别的角色')
-      const { roles: next } = await replaceAccountRoles(db, id, role, roles)
+      const { denial, defined } = await targetAccess(ctx, db, target.id, { assigning:true })
+      if (denial) return denial
+      if (roleLevel(role) > highestLevel(ctx.user.roles)) return fail(ctx, 403, 2005, '不能赋予高于自己角色级别的角色')
+      const { roles: next } = await replaceAccountRoles(db, id, role, defined)
       return { code: 0, data: { ...target, roles: next } }
     })
   } catch {

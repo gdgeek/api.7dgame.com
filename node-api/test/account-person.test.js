@@ -52,8 +52,8 @@ test('legacy assignment rejects unsupported roles without mutating permissions',
     transaction: async fn => fn(db),
     one: async () => ({ id: 42, username: 'example' }),
     query: async sql => {
-      assert.match(sql,/^SELECT a.item_name FROM auth_assignment/)
-      return [{item_name:'user'}]
+      assert.match(sql,/^SELECT a.item_name,i.name FROM auth_assignment .* LOCK IN SHARE MODE$/)
+      return [{item_name:'user', name:'user'}]
     },
   }
   for (const auth of ['root','unknown','',true,[]]) {

@@ -37,6 +37,7 @@ test('only a duplicate address belonging to another user reports an email confli
           return scenario === 'unknown' ? null : { id:scenario === 'same-user' ? 7 : 8 }
         },
         async query(sql) {
+          if (sql.includes('FROM auth_assignment')) return []
           if (scenario === 'connection') throw new Error('database unavailable')
           if (scenario === 'profile' && sql.startsWith('UPDATE user SET')) return { affectedRows:1 }
           throw duplicate()
@@ -44,7 +45,7 @@ test('only a duplicate address belonging to another user reports an email confli
       }),
     }
     let status
-    const response = await update({ db, body:{ id:7, email }, status:value => { status = value } })
+    const response = await update({ db, user:{ id:2, roles:['admin'] }, body:{ id:7, email }, status:value => { status = value } })
     assert.deepEqual(lookups, ['profile','connection'].includes(scenario)
       ? [] : [['SELECT id FROM user WHERE email=?', [email]]])
     assert.deepEqual([status,response], scenario === 'taken'

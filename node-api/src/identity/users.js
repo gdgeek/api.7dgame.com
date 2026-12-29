@@ -3,13 +3,14 @@ import { deleteLockedAccount } from './account-deletion.js'
 import { contributorConflict } from './contributor-policy.js'
 import { AccountConflict, findUsername, writeAccountRow } from './account-conflict.js'
 import { replaceAccountRoles } from './role-assignment.js'
+import { targetRoles } from './role-queries.js'
 import { error } from '../http.js'
 import { file } from '../assets/models.js'
 import { people, person } from './people.js'
 import { validNickname } from './nickname.js'
 import { accountData, updateProfile } from './profile.js'
 import { accessToken, revokeUserSessions } from './auth.js'
-import { enabled, hashPassword, isId, now, organizations, passwordErrors, randomKey, roleNames, secretMatches } from './common.js'
+import { enabled, hashPassword, isId, now, organizations, passwordErrors, randomKey, secretMatches } from './common.js'
 import { forwardSharedWrite, iamSecret, revocationSecret, shadow, sharedWrite, sharedWritePhase } from './provider.js'
 
 const sorted = values => JSON.stringify(values.map(String).sort())
@@ -172,7 +173,7 @@ function mutate(action) {
       const target = await db.one('SELECT id,username FROM user WHERE id=? FOR UPDATE', [id])
       if (!target) ctx.error(400, '没有user')
       if (+id === +ctx.user.id && action !== 'auth') ctx.error(400, deleting ? '不能删除自己' : '不能修改自己')
-      const roles = await roleNames(db, id)
+      const { defined:roles } = await targetRoles(db, target.id)
       if (roles.includes('root')) ctx.error(400, deleting ? 'root用户不可删除' : 'root用户不可修改')
       if (action === 'auth') return assign(ctx, db, id, roles)
       if (!ctx.user.roles.includes('root') && (roles.includes('admin') || (!deleting && roles.includes('manager')))) ctx.error(400, '权限不足')

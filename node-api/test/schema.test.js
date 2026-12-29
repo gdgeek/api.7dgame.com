@@ -231,6 +231,35 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       }), e => e === rollback)
     })
 
+    await t.test('plugin management protects root by role definition and keeps assignment spelling in profiles', async () => {
+      const rollback = new Error('discard protected accounts')
+      await assert.rejects(db.transaction(async tx => {
+        await tx.query("INSERT INTO user(id,username) VALUES(39,'fixture_protected'),(40,'fixture_peer')")
+        await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES('39','user'),('39','ROOT'),('40','ADMIN'),('040','root')")
+        const user = { id:2, roles:['admin'] }
+        const ctx = { db:tx, body:{ id:39, nickname:'edited', role:'user' }, user, status:n => assert.equal(n, 403) }
+        for (const command of [update, remove, changeRole]) {
+          assert.equal((await command(ctx)).code, 2006)
+        }
+        for (const action of ['update', 'delete', 'auth']) {
+          const route = 'v1/person/' + action
+          const request = { ...ctx, route, env:{}, error, params:{ id:'39' }, body:{ ...ctx.body, auth:'manager' } }
+          await assert.rejects(userRoutes[route](request),
+            { status:400, message:action === 'delete' ? 'root用户不可删除' : 'root用户不可修改' })
+        }
+        assert.deepEqual(await tx.one('SELECT nickname FROM user WHERE id=39'), { nickname:null })
+        assert.equal(await tx.one('SELECT id FROM user_info WHERE user_id=39'), null)
+        const peer = await update({ ...ctx, body:{ id:40, nickname:'peer' }, status:assert.fail })
+        assert.deepEqual(peer.data.roles, ['ADMIN'])
+        assert.equal(peer.data.nickname, 'peer')
+        const delegate = { ...ctx, route:'v1/person/auth', env:{}, error, user:{ id:3, roles:['root'] },
+          body:{ id:40, auth:'admin' } }
+        assert.equal((await userRoutes[delegate.route](delegate)).success, 1)
+        assert.equal((await userRoutes[delegate.route](delegate)).success, 0)
+        throw rollback
+      }), e => e === rollback)
+    })
+
     for (const route of ['v1/person/delete', 'v1/plugin-user/delete-user']) {
       await t.test(route + ' keeps other profiles and removes only the deleted account grants', async () => {
         const rollback = new Error('discard account removal')
@@ -375,7 +404,8 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       assert.equal(JSON.parse(await run('db/nickname/plan')).status, 'pending')
       const nickname = '𠮷 🚲'
       let status
-      const rejected = await update({ db, body:{ id:1, nickname }, status: n => { status = n } })
+      const user = { id:2, roles:['admin'] }
+      const rejected = await update({ db, user, body:{ id:1, nickname }, status: n => { status = n } })
       assert.equal(status, 400)
       assert.equal(rejected.code, 4001)
       assert.deepEqual(await db.one('SELECT nickname FROM user WHERE id=1'), { nickname:'学员' })
@@ -389,7 +419,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       assert.equal(JSON.parse(await run('db/nickname/up',confirm)).changed, false)
       assert.equal(JSON.parse(await run('db/verify')).verified, true)
       assert.deepEqual(await history(), initial)
-      const saved = await update({ db, body:{ id:1, nickname } })
+      const saved = await update({ db, user, body:{ id:1, nickname } })
       assert.equal(saved.data.nickname, nickname)
       assert.equal((await users({ db, query:{ id:1 } })).data.nickname, nickname)
       await db.query('UPDATE user SET nickname=NULL WHERE id=1')

@@ -2,6 +2,16 @@
 // only the numeric side so the text index still distinguishes '01' from '1'.
 export const roleUserMatch = 'a.user_id=CAST(u.id AS CHAR CHARACTER SET ascii)'
 
+// Writers protect a target by the matched role definition, as in Identity.
+// Keep the original assignment spelling for managed profile responses.
+// The caller locks the user row first, except during password preflight.
+export async function targetRoles(db, id, { preflight = false } = {}) {
+  const rows = await db.query(
+    'SELECT a.item_name,i.name FROM auth_assignment a JOIN auth_item i ON i.name=a.item_name AND i.type=1 WHERE a.user_id=?' +
+    (preflight ? '' : ' LOCK IN SHARE MODE'), [String(id)])
+  return { defined:rows.map(row => row.name), assigned:rows.map(row => row.item_name) }
+}
+
 async function groupedRoles(db, ids, field) {
   const result = new Map(ids.map(id => [String(id), []]))
   if (!ids.length) return result

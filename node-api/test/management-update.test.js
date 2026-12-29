@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { update } from '../src/management/commands.js'
+import { changeRole, remove, update } from '../src/management/commands.js'
 
 function fixture({ missingGroup = false, current = { id:7, nickname:'current', status:10 } } = {}) {
   const writes = []
@@ -30,11 +30,61 @@ function fixture({ missingGroup = false, current = { id:7, nickname:'current', s
   }
   let status = 200
   const run = async body => {
-    const data = await update({ db, body:{ id:7, ...body }, status:value => { status = value } })
+    const data = await update({ db, user:{ id:2, roles:['admin'] }, body:{ id:7, ...body }, status:value => { status = value } })
     return { status, data }
   }
   return { run, writes }
 }
+
+test('all management writes protect the locked target before validation, side effects and deletion', async () => {
+  for (const [actor, roles, code] of [
+    ['admin', ['user', 'root'], 2006], ['root', ['root'], 2006],
+    ['manager', ['user', 'admin'], 2004], ['user', ['manager'], 2004],
+  ]) {
+    for (const command of [update, remove, changeRole]) {
+      const calls = []
+      let status
+      const db = {
+        transaction:work => work(db),
+        async one(sql) { calls.push(sql); return { id:7 } },
+        async query(sql, args) {
+          calls.push(sql)
+          assert.deepEqual(args, ['7'])
+          return roles.map(name => ({ name, item_name:name }))
+        },
+      }
+      const body = { id:'7', nickname:'edited', organization_ids:[0], role:'user' }
+      const reply = await command({ db, body, user:{ id:2, roles:[actor] }, status:value => { status = value } })
+      const message = code === 2004 ? '不能修改比自己角色级别高的用户' :
+        command === changeRole ? 'root 用户角色不可修改' : 'root 用户不可修改或删除'
+      assert.deepEqual([status, reply], [403, { code, message }])
+      assert.equal(calls.length, 2)
+      assert.match(calls[0], /FROM user WHERE id=\? FOR UPDATE$/)
+      assert.match(calls[1], /FROM auth_assignment .* (FOR SHARE|LOCK IN SHARE MODE)$/)
+    }
+  }
+})
+
+test('protected password updates deny before preflight feedback and check again after hashing', async () => {
+  for (const promoted of [false,true]) {
+    const reads = []
+    const db = {
+      transaction:work => work(db),
+      async one() { return { id:7, username:'fixture' } },
+      async query(sql) {
+        reads.push(sql)
+        const name = promoted && reads.length === 1 ? 'user' : 'root'
+        return [{ name, item_name:name }]
+      },
+    }
+    let status
+    const body = { id:7, password:promoted ? 'LocalSample!9-A73' : 'x' }
+    const reply = await update({ db, body, user:{ id:2, roles:['admin'] }, status:value => { status = value } })
+    assert.deepEqual([status, reply], [403, { code:2006, message:'root 用户不可修改或删除' }])
+    assert.equal(reads.length, promoted ? 2 : 1)
+    assert.ok(reads.every(sql => sql.includes('FROM auth_assignment')))
+  }
+})
 
 test('an account removed before the membership write returns the existing missing-user response', async () => {
   const { run, writes } = fixture({ current:null })
