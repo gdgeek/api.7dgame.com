@@ -4,6 +4,7 @@ import { phpJson } from './format.js'
 import { principalColumn } from './database.js'
 import { fileById, decoded, pick } from './assets/models.js'
 import { roleNames } from './identity/common.js'
+import { schoolPage } from './education/school-models.js'
 import { serialize, filterFields } from './scenes/models.js'
 import { create } from './scenes/writes.js'
 
@@ -32,41 +33,18 @@ async function joined(ctx, row) {
 
 async function model(ctx, type, row, query = ctx.query) {
   if (!row) return null
+  if (type.startsWith('edu-')) return (await schoolPage(ctx, type, [row], query))[0]
+  if (type === 'verse') return serialize(ctx, type, row, query)
   const { db } = ctx
   const extras = new Set(expand(query).map(s => s.split('.')[0]))
   const many = async (childType, key, sql) => {
     const values = await db.query(sql, [row.id])
     return Promise.all(values.map(value => model(ctx, childType, value, nested(query,key))))
   }
-  if (type === 'verse') return serialize(ctx, type, row, query)
-  if (type === 'edu-teacher' || type === 'edu-student') {
-    const result = { id: row.id, user: await account(db, row.user_id) }
-    if (type === 'edu-student' || extras.has('class')) {
-      result.class = await model(ctx,'edu-class',await child(db,'edu-class',row.class_id),
-        type === 'edu-student' ? {fields:'id,name,info',expand:'image,school'} : nested(query,'class'))
-    }
-    return filterFields(result, query)
-  }
   if (Object.hasOwn(row, 'info')) row.info = decoded(row.info)
-  const defaults = type === 'edu-class' ? pick(row,['id','name','created_at','updated_at','info','school_id']) : row
-  const result = filterFields(defaults, query)
+  const result = filterFields(row, query)
   if (models[type].timestamps && extras.has('image')) result.image = await fileById(ctx,row.image_id,nested(query,'image'))
-  if (type === 'edu-class') {
-    if (extras.has('school')) result.school = await model(ctx,'edu-school',await child(db,'edu-school',row.school_id),nested(query,'school'))
-    for (const name of ['student','teacher']) {
-      const key = 'edu' + name[0].toUpperCase() + name.slice(1) + 's'
-      if (extras.has(key)) result[key] = await many('edu-' + name,key,'SELECT * FROM edu_' + name + ' WHERE class_id=?')
-      if (extras.has(name+'s')) {
-        const members = await db.query('SELECT user_id FROM edu_' + name + ' WHERE class_id=?',[row.id])
-        result[name+'s'] = await Promise.all(members.map(m => account(db,m.user_id,true)))
-      }
-    }
-  } else if (type === 'edu-school') {
-    for (const key of ['eduClasses','classes']) {
-      if (extras.has(key)) result[key] = await many('edu-class',key,'SELECT * FROM edu_class WHERE school_id=?')
-    }
-    if (extras.has('principal')) result.principal = await account(db,row.principal_id ?? row.principal ?? null,true)
-  } else if (type === 'group') {
+  if (type === 'group') {
     if (extras.has('user')) result.user = await account(db,row.user_id,true)
     if (extras.has('joined')) result.joined = await joined(ctx,row)
     if (extras.has('groupUsers')) result.groupUsers = await db.query('SELECT * FROM group_user WHERE group_id=?',[row.id])
@@ -86,7 +64,7 @@ async function list(ctx,type,action) {
       const link = action === 'by-student' ? 'edu_student' : 'edu_teacher'
       const rows = await db.query('SELECT c.* FROM edu_class c JOIN ' + link +
         ' t ON t.class_id=c.id WHERE t.user_id=?',[user.id])
-      return Promise.all(rows.map(row=>model(ctx,type,row)))
+      return schoolPage(ctx, type, rows)
     }
     if (action === 'teacher-me') add('id IN (SELECT class_id FROM edu_teacher WHERE user_id=?)',user.id)
     if (action === 'teacher-me' || action === 'index') {
@@ -128,6 +106,7 @@ async function list(ctx,type,action) {
   }
   const rows = await db.query('SELECT *' + sql + suffix,values)
   if (type === 'edu-student' && action === 'me') return model(ctx,type,rows[0])
+  if (type.startsWith('edu-')) return schoolPage(ctx, type, rows)
   return Promise.all(rows.map(row => model(ctx,type,row)))
 }
 
