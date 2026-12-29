@@ -193,6 +193,40 @@ test('storage rejects traversal and symlinks, resumes by offset and verifies dig
   assert.equal(await upload(ctx), null)
 })
 
+test('rejected upload attempts preserve the acknowledged prefix and the published file for a retry', async t => {
+  const root = await scratch(t)
+  await mkdir(join(root, 'store'))
+  const target = join(root, 'store', 'movie.txt')
+  await writeFile(target, 'published')
+  const ctx = context()
+  ctx.env.LOCAL_STORAGE_ROOT = root
+  const md5 = createHash('md5').update('abcdefghijkl').digest('hex')
+  const part = join(root, 'temp/.parts/7', md5 + '.part')
+  const path = join(root, 'incoming')
+  ctx.files = { file: { path } }
+  const send = async (chunk, skip, progress) => {
+    await writeFile(path, chunk)
+    ctx.body = { filename: 'movie.txt', md5, size: 12, block_size: 4, skip, upload_size: progress }
+    return routes['v1/upload/file'](ctx)
+  }
+  assert.equal((await send('abcd', 0, 4)).uploadedSize, 4)
+  for (const [chunk, skip, progress] of [
+    ['efg', 1, 8], ['efghi', 1, 8], ['', 1, 4], ['efgh', 1, 3], ['bad', 0, 4], ['baddefghijkl', 0, 12]
+  ]) {
+    await assert.rejects(send(chunk, skip, progress), { status: 400 })
+    assert.equal(await readFile(part, 'utf8'), 'abcd')
+  }
+  assert.equal((await send('efgh', 1, 8)).uploadedSize, 8)
+  for (const chunk of ['ijk', 'iJKL']) {
+    await assert.rejects(send(chunk, 2, 12), { status: 400, message: '文件 MD5 校验失败' })
+    assert.equal(await readFile(part, 'utf8'), 'abcdefgh')
+    assert.equal(await readFile(target, 'utf8'), 'published')
+  }
+  assert.equal((await send('ijkl', 2, 12)).over, true)
+  assert.equal(await readFile(target, 'utf8'), 'abcdefghijkl')
+  await assert.rejects(readFile(part), { code: 'ENOENT' })
+})
+
 test('upload HEAD matches the object path across full keys and older filename registrations', async t => {
   const root = await scratch(t)
   const filename = '图 1+.txt', md5 = createHash('md5').update('sample').digest('hex')

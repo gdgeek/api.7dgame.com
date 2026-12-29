@@ -1,12 +1,11 @@
-import { createHash } from 'node:crypto'
-import { createReadStream } from 'node:fs'
-import { mkdir, open, lstat, rename, unlink } from 'node:fs/promises'
+import { mkdir, open, lstat } from 'node:fs/promises'
 import { resolve, basename, dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import mime from 'mime-types'
 import { requireManagement } from './access.js'
 import { isStorageBucket, storageBase } from './storage-address.js'
 import { registeredUpload } from './upload-registration.js'
+import { storeUploadPart } from './upload-parts.js'
 import readings from './transliteration.json' with { type: 'json' }
 
 // Yii uses ICU Any-Latin; Latin-ASCII for the legacy filename parameter.
@@ -149,30 +148,6 @@ async function download(ctx) {
   }
 }
 
-const pending = new Map()
-
-async function writePart(ctx, part, upload, offset, complete, size, digest, bucket, key) {
-  const before = await exists(part)
-  if (offset && (!before?.isFile() || before.size !== offset)) ctx.error(400, '上传分片偏移不匹配')
-  const handle = await open(part, offset ? 'a' : 'w', 0o600)
-  try {
-    await pipeline(createReadStream(upload.path), handle.createWriteStream())
-  } finally {
-    await handle.close()
-  }
-  const actual = (await lstat(part)).size
-  if (!complete) return { over: false, uploadedSize: actual }
-  const hash = createHash('md5')
-  for await (const chunk of createReadStream(part)) hash.update(chunk)
-  if (actual !== size || digest !== hash.digest('hex')) {
-    await unlink(part)
-    ctx.error(400, '文件 MD5 校验失败')
-  }
-  const target = await storagePath(ctx, bucket, key, true)
-  await rename(part, target)
-  return { over: true, key, url: storageUrl(ctx, bucket, key), target: dirname(target) + '/' }
-}
-
 async function uploadFile(ctx) {
   const head = ctx.req.method === 'HEAD'
   const data = head ? ctx.query : ctx.body
@@ -212,14 +187,14 @@ async function uploadFile(ctx) {
   // Keep partial data out of the public tree. Two owners uploading the same
   // content must not truncate one another's partial file.
   const part = await storagePath(ctx, 'temp', '.parts/' + ctx.user.id + '/' + md5 + '.part', true)
-  const task = (pending.get(part) ?? Promise.resolve()).catch(() => {}).then(() =>
-    writePart(ctx, part, upload, skip * block, size === uploaded, size, md5, bucket, key))
-  pending.set(part, task)
-  try {
-    return { ...(await task), bucket, filename, size, md5, data }
-  } finally {
-    if (pending.get(part) === task) pending.delete(part)
-  }
+  const target = await storeUploadPart({
+    part, source: upload, offset: skip * block, uploaded, size, md5,
+    destination: () => storagePath(ctx, bucket, key, true)
+  })
+  const result = target
+    ? { over: true, key, url: storageUrl(ctx, bucket, key), target: dirname(target) + '/' }
+    : { over: false, uploadedSize: uploaded }
+  return { ...result, bucket, filename, size, md5, data }
 }
 
 export const storageRoutes = {
