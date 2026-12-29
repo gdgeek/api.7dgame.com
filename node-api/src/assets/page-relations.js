@@ -11,8 +11,24 @@ async function byId(db, sql, ids) {
   return result
 }
 
-export function filesById(db, ids) {
+function filesById(db, ids) {
   return byId(db, 'SELECT * FROM file WHERE id IN (?)', ids)
+}
+
+export function sceneFiles(db, scene, { metas = [], resources, subtitles = [], space }) {
+  const fileIds = new Set()
+  if (scene.image_id) fileIds.add(scene.image_id)
+  for (const meta of metas) if (meta.image_id) fileIds.add(meta.image_id)
+  for (const group of [resources, subtitles]) {
+    for (const asset of group) {
+      if (asset.file_id) fileIds.add(asset.file_id)
+      if (asset.image_id) fileIds.add(asset.image_id)
+    }
+  }
+  for (const id of [space?.image_id, space?.mesh_id, space?.file_id]) {
+    if (id) fileIds.add(id)
+  }
+  return filesById(db, fileIds)
 }
 
 async function authorsById(db, ids, roleIds) {

@@ -5,6 +5,7 @@ import { decoded } from './models.js'
 import { requireManagement, subtitlesEnabled } from './access.js'
 import { downloadRange, storagePath, storageUrl } from './storage.js'
 import { buckets, credentials } from './cloud.js'
+import { currentSnapshot } from '../scenes/snapshots.js'
 import { viewable } from '../scenes/models.js'
 
 const digest = value => createHash('md5').update(value).digest('hex')
@@ -105,7 +106,7 @@ async function snapshotFile(ctx) {
   const { verseId, fileId } = ctx.params
   ctx.header('Cache-Control', 'private, no-store')
   if (!subtitlesEnabled(ctx.env)) ctx.error(404, '')
-  const snapshot = await ctx.db.one('SELECT resources FROM snapshot WHERE verse_id=?', [verseId])
+  const snapshot = await currentSnapshot(ctx.db, verseId, { resources:true })
   if (!snapshot || !await viewable(ctx, await ctx.db.one('SELECT * FROM verse WHERE id=?', [verseId]))) ctx.error(404, '')
   const resources = decoded(snapshot.resources, 2)
   const captured = Object.values(resources ?? {}).find(r =>

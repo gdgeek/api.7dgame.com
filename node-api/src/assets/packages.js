@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import AdmZip from 'adm-zip'
 import { deflateRaw } from 'pako'
 import { codeRow, codesById } from '../scenes/codes.js'
-import { filesById } from './page-relations.js'
+import { sceneFiles } from './page-relations.js'
 import { syncMetaResources, syncVerseMetas, verseResources, viewable } from '../scenes/models.js'
 import { decoded } from '../scenes/canonical.js'
 import { parseIntegerJson, stringifyIntegerJson } from '../json-integers.js'
@@ -37,17 +37,6 @@ function resourcesByMeta(metas, resources, links) {
   return grouped
 }
 
-function packageFiles(db, scene, metas, resources) {
-  const fileIds = new Set()
-  if (scene.image_id) fileIds.add(scene.image_id)
-  for (const meta of metas) if (meta.image_id) fileIds.add(meta.image_id)
-  for (const asset of resources) {
-    if (asset.file_id) fileIds.add(asset.file_id)
-    if (asset.image_id) fileIds.add(asset.image_id)
-  }
-  return filesById(db, fileIds)
-}
-
 export async function exportScene(ctx) {
   const { db, params: { id } } = ctx
   const row = await db.one('SELECT * FROM verse WHERE id=?', [id])
@@ -58,7 +47,7 @@ export async function exportScene(ctx) {
   const metaResourceLinks = metaIds.length ? await db.query(
     'SELECT meta_id,resource_id FROM meta_resource WHERE meta_id IN (?)', [metaIds]) : []
   const assets = await db.query(verseResources, [id])
-  const files = await packageFiles(db, row, list, assets)
+  const files = await sceneFiles(db, row, { metas:list, resources:assets })
   const projectFile = id => file(ctx, files.get(id))
   const verse = {
     ...pick(row, ['id', 'author_id', 'name', 'description']),
