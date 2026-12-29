@@ -16,11 +16,11 @@ async function textColumn(db, table, field, columns) {
   return column
 }
 
-export async function columnTextError(db, table, field, value, limit = 255, columns) {
+export async function columnTextError(db, table, field, value, { limit = 255, minCapacity = 255, columns } = {}) {
   const issue = textError(value, limit)
   if (issue) return issue
   const supplementary = /[\u{10000}-\u{10ffff}]/u.test(value)
-  if (!supplementary && value.length <= 255) return
+  if (!supplementary && value.length <= minCapacity) return
 
   // Older names and descriptions use utf8mb3. Some installations have
   // upgraded individual columns or widened the optional description.

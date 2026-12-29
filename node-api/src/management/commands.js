@@ -5,7 +5,7 @@ import { deleteLockedAccount, deletionOptions } from '../identity/account-deleti
 import { AccountConflict, findUsername, writeAccountRow } from '../identity/account-conflict.js'
 import { replaceAccountRoles } from '../identity/role-assignment.js'
 import { targetRoles } from '../identity/role-queries.js'
-import { nicknameValidator, validNickname } from '../identity/nickname.js'
+import { accountTextValidator } from '../identity/account-text.js'
 import { hashPassword, isId, now, randomKey } from '../identity/common.js'
 import { passwordErrors } from '../identity/password-policy.js'
 import { revokeUserSessions } from '../identity/auth.js'
@@ -60,9 +60,12 @@ export async function create(ctx) {
   if (!validStatus(body.status)) return invalid(ctx, '账号状态无效')
   const errors = passwordErrors(body.password, { username: body.username, email: optional(body.email) })
   if (errors.length) return weak(ctx, errors)
+  const accepts = accountTextValidator(db)
+  if (!await accepts.username(body.username)) return invalid(ctx, '用户名无效')
   if (await findUsername(db, body.username)) return conflict(ctx, 'username')
   try {
-    if (!await validNickname(db, optional(body.nickname))) return invalid(ctx, '昵称无效')
+    if (!await accepts.nickname(optional(body.nickname))) return invalid(ctx, '昵称无效')
+    if (!await accepts.email(optional(body.email))) return invalid(ctx, '邮箱无效')
     const fields = await userFields(body)
     return await actorWrite(ctx, 'v1/plugin-user/create-user', async ({ db:tx }) => {
       const row = await insertUser(tx, fields, 'user', ids)
@@ -78,7 +81,7 @@ export async function create(ctx) {
 
 const rankError = '不能分配高于自身的角色'
 
-async function createBatchRow(ctx, entry, username, { ids, level, acceptsNickname }) {
+async function createBatchRow(ctx, entry, username, { ids, level, accepts }) {
   if (!username || Array.from(username).length > 64) return { error:'用户名不能为空且不超过64字符' }
   const errors = passwordErrors(entry.password, { username, email:optional(entry.email) })
   if (errors.length) return { error:errors.join('；') }
@@ -86,9 +89,11 @@ async function createBatchRow(ctx, entry, username, { ids, level, acceptsNicknam
   const { role } = entry
   if (!roleLevel(role) || role === 'root') return { error:'角色无效或不允许分配 root' }
   if (roleLevel(role) > level) return { error:rankError }
+  if (!await accepts.username(username)) return { error:'用户名无效' }
   if (await findUsername(ctx.db, username)) return { error:'用户名已存在' }
   try {
-    if (!await acceptsNickname(optional(entry.nickname))) return { error:'昵称无效' }
+    if (!await accepts.nickname(optional(entry.nickname))) return { error:'昵称无效' }
+    if (!await accepts.email(optional(entry.email))) return { error:'邮箱无效' }
     const fields = await userFields({ ...entry, username })
     return await actorWrite(ctx, 'v1/plugin-user/batch-create-users', ({ db, user }) => {
       if (roleLevel(role) > highestLevel(user.roles)) return { error:rankError }
@@ -105,7 +110,7 @@ export async function batch(ctx) {
   if (!Array.isArray(ids)) return ids
   const inputs = ctx.body.users
   if (!Array.isArray(inputs) || inputs.length < 1 || inputs.length > 100) return invalid(ctx, '用户数组长度必须在 1-100 之间')
-  const selection = { ids, level:highestLevel(ctx.user.roles), acceptsNickname:nicknameValidator(ctx.db) }
+  const selection = { ids, level:highestLevel(ctx.user.roles), accepts:accountTextValidator(ctx.db) }
   const results = []
   let success = 0
   let stopped
@@ -196,7 +201,9 @@ export async function update(ctx) {
         if (errors.length) return weak(ctx, errors)
         changes.password_hash = passwordHash
       }
-      if (!await validNickname(tx, changes.nickname)) return invalid(ctx, '昵称无效')
+      const accepts = accountTextValidator(tx)
+      if (!await accepts.nickname(changes.nickname)) return invalid(ctx, '昵称无效')
+      if (!await accepts.email(changes.email)) return invalid(ctx, '邮箱无效')
       if (Object.keys(changes).length) {
         changes.updated_at = now()
         await writeAccountRow(tx, { email:changes.email, id }, 'UPDATE user SET ? WHERE id=?', [changes, id])

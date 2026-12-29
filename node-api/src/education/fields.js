@@ -29,7 +29,7 @@ export async function educationFields(db, type, config, existing, body) {
     } else if (Object.hasOwn(references,field)) {
       if (!['string','number'].includes(typeof value) || !/^\s*[+-]?\d+\s*$/.test(value)) invalid(field,'必须是整数。')
     } else {
-      const message = await columnTextError(db, type.replace('-', '_'), field, value, field === 'name' ? 255 : Infinity)
+      const message = await columnTextError(db, type.replace('-', '_'), field, value, { limit: field === 'name' ? 255 : Infinity })
       if (message) invalid(field, message)
     }
   }

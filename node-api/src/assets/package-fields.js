@@ -98,7 +98,7 @@ export async function checkImportText(ctx, table, fields) {
   for (const field of text[table]) {
     const value = fields[field]
     if (value == null) continue
-    const issue = await columnTextError(ctx.db, table, field, value, 255, ctx.packageColumns)
+    const issue = await columnTextError(ctx.db, table, field, value, { columns: ctx.packageColumns })
     if (issue) ctx.error(400, table + '.' + field + issue)
   }
 }

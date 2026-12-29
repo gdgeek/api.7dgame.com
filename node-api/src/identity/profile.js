@@ -1,5 +1,5 @@
 import { accountSaveOptions } from './account-initialization.js'
-import { validNickname } from './nickname.js'
+import { validNickname } from './account-text.js'
 import { decodeProfileInfo } from './profile-info.js'
 import { file, fileById } from '../assets/models.js'
 import { isId, localDate, now, organizations, roleNames } from './common.js'
