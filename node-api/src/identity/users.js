@@ -4,9 +4,9 @@ import { replaceAccountRoles } from './role-assignment.js'
 import { error } from '../http.js'
 import { file } from '../assets/models.js'
 import { people, person } from './people.js'
-import { parseInfo, profile } from './profile.js'
+import { accountData, updateProfile } from './profile.js'
 import { accessToken, revokeUserSessions } from './auth.js'
-import { enabled, ensureUserInfo, hashPassword, isId, localDate, now, organizations, passwordErrors, randomKey, roleNames, secretMatches } from './common.js'
+import { enabled, ensureUserInfo, hashPassword, isId, now, organizations, passwordErrors, randomKey, roleNames, secretMatches } from './common.js'
 import { forwardSharedWrite, iamSecret, revocationSecret, shadow, sharedWrite, sharedWritePhase } from './provider.js'
 
 const sorted = values => JSON.stringify(values.map(String).sort())
@@ -46,13 +46,10 @@ async function compare(ctx, data, plugin) {
 }
 
 async function current(ctx, user = ctx.user) {
-  const { id, username, nickname, email, email_verified_at: verifiedAt } = user
-  const data = {
-    id, userData: { nickname, username }, userInfo: await profile(ctx, id),
-    roles: user.roles ?? await roleNames(ctx.db, id), organizations: await organizations(ctx.db, id),
-    email, emailVerified: !!verifiedAt, emailVerifiedAt: verifiedAt,
-    emailBind: email ? { email, verified: !!verifiedAt, verifiedAt, verifiedAtFormatted: verifiedAt ? localDate(verifiedAt) : null } : null,
-  }
+  return profileResponse(ctx, await accountData(ctx, user))
+}
+
+async function profileResponse(ctx, data) {
   await compare(ctx, data, false)
   return { success: true, message: 'ok', data }
 }
@@ -71,33 +68,9 @@ async function update(ctx) {
     if (profile?.avatar) profile.avatar = file(ctx, profile.avatar)
     return response
   }
-  const { body, user } = ctx
-  // Validate before starting a write. Keep form errors independent of
-  // database details and of the values supplied by the caller.
-  const invalid = () => ctx.error(400, '用户资料无效')
-  const nickname = body.nickname === undefined ? user.nickname : body.nickname
-  if (nickname != null && (typeof nickname !== 'string' || [...nickname].length > 255)) invalid()
-  if (body.avatar_id != null && body.avatar_id !== '' && (!isId(body.avatar_id) || !await ctx.db.one('SELECT id FROM file WHERE id=?', [body.avatar_id]))) {
-    invalid()
-  }
-  let value = body.info
-  if (typeof value === 'string') {
-    value = parseInfo(value.replaceAll("'", '"'))
-    // Yii validates the decoded string as a JSON array/object. Only an
-    // actual null in the request can clear the existing profile.
-    if (value === null) invalid()
-  }
-  if (value != null && typeof value !== 'object') invalid()
-  await ctx.db.transaction(async db => {
-    await db.query('UPDATE user SET nickname=?, updated_at=? WHERE id=?', [nickname, now(), user.id])
-    const existing = await db.one('SELECT * FROM user_info WHERE user_id=? LIMIT 1 FOR UPDATE', [user.id])
-    const fields = [value === undefined ? existing?.info ?? null : value === null ? null : JSON.stringify(value),
-      body.avatar_id === undefined ? existing?.avatar_id ?? null : body.avatar_id || null]
-    if (existing) await db.query('UPDATE user_info SET info=?, avatar_id=? WHERE id=?', [...fields, existing.id])
-    else await db.query('INSERT INTO user_info(info,avatar_id,user_id) VALUES(?,?,?)', [...fields, user.id])
-  })
-  user.nickname = nickname
-  return current(ctx)
+  const data = await updateProfile(ctx)
+  ctx.user.nickname = data.userData.nickname
+  return profileResponse(ctx, data)
 }
 
 async function creation(ctx) {
