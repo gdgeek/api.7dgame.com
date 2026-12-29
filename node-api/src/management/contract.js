@@ -12,3 +12,4 @@ export function fail(ctx, status, code, message, extra = {}) {
 }
 export const invalid = (ctx, msg) => fail(ctx, 400, 4001, msg)
 export const missing = ctx => fail(ctx, 404, 4004, '用户不存在')
+export const stale = ctx => fail(ctx, 409, 4090, '账号权限或组织已变更，请刷新后重试')

@@ -256,6 +256,29 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       }), err => err === rollback)
     })
 
+    await t.test('both role editors reject an outdated selection before replacing assignments', async () => {
+      const rollback = new Error('discard role changes')
+      await assert.rejects(db.transaction(async tx => {
+        const statuses = []
+        const ctx = { db:tx, env:{}, user:{ id:2, roles:['admin'] }, error, status:n => statuses.push(n) }
+        const edit = (role, expected_roles) => changeRole({ ...ctx, body:{ id:1, role, expected_roles } })
+        const person = (auth, expected_roles) => userRoutes['v1/person/auth']({
+          ...ctx, route:'v1/person/auth', body:{ id:1, auth, expected_roles },
+        })
+        const stale = { code:4090, message:'账号权限或组织已变更，请刷新后重试' }
+        assert.equal((await edit('manager', ['user'])).code, 0)
+        assert.deepEqual(await person('user', ['user']), stale)
+        assert.deepEqual(await edit('user', ['user']), stale)
+        assert.deepEqual(await edit('user', null), stale)
+        assert.deepEqual(statuses, [409, 409, 409])
+        assert.deepEqual(await tx.query("SELECT item_name FROM auth_assignment WHERE user_id='1' ORDER BY item_name"),
+          [{ item_name:'manager' }, { item_name:'user' }])
+        assert.equal((await person('user', ['user', 'manager', 'user'])).assigned.user, 'role')
+        assert.equal((await edit('manager')).code, 0)
+        throw rollback
+      }), err => err === rollback)
+    })
+
     await t.test('plugin management protects root by role definition and keeps assignment spelling in profiles', async () => {
       const rollback = new Error('discard protected accounts')
       await assert.rejects(db.transaction(async tx => {

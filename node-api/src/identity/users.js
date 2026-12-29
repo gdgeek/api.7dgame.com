@@ -3,6 +3,8 @@ import { deleteLockedAccount, deletionOptions } from './account-deletion.js'
 import { AccountConflict, findUsername, writeAccountRow } from './account-conflict.js'
 import { replaceAccountRoles } from './role-assignment.js'
 import { targetRoles } from './role-queries.js'
+import { matchesExpectedRoles } from '../management/role-policy.js'
+import { stale } from '../management/contract.js'
 import { error } from '../http.js'
 import { file } from '../assets/models.js'
 import { people, person } from './people.js'
@@ -152,6 +154,7 @@ async function assign(ctx, db, id, roles) {
   const role = ctx.body.auth
   if (ctx.user.roles.includes('admin') && ['root', 'admin'].includes(role)) ctx.error(400, '权限不足')
   if (!['manager', 'admin', 'user'].includes(role)) ctx.error(400, '无效的权限')
+  if (!matchesExpectedRoles(roles, ctx.body.expected_roles)) return stale(ctx)
   const { success } = await replaceAccountRoles(db, id, role, roles)
   const rows = await db.query("SELECT i.name,i.type,a.user_id FROM auth_item i LEFT JOIN auth_assignment a ON a.item_name=i.name AND a.user_id=? WHERE i.name NOT LIKE '/%' ORDER BY i.name", [String(id)])
   const group = assigned => {

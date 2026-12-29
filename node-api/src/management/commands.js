@@ -9,10 +9,10 @@ import { nicknameValidator, validNickname } from '../identity/nickname.js'
 import { hashPassword, isId, now, randomKey } from '../identity/common.js'
 import { passwordErrors } from '../identity/password-policy.js'
 import { revokeUserSessions } from '../identity/auth.js'
-import { fail, invalid, missing, string, validStatus } from './contract.js'
+import { fail, invalid, missing, stale, string, validStatus } from './contract.js'
 import { addMemberships, organizationsExist, replaceMemberships } from './organization-memberships.js'
 import { managed } from './queries.js'
-import { highestLevel, roleLevel, targetRestriction } from './role-policy.js'
+import { highestLevel, matchesExpectedRoles, roleLevel, targetRestriction } from './role-policy.js'
 
 const optional = value => string(value).trim() || null
 const conflict = (ctx, field) => fail(ctx, 409, 4002, field === 'username' ? '用户名已存在' : '用户名或邮箱已存在')
@@ -240,6 +240,7 @@ export async function changeRole(ctx) {
       const { denial, defined } = await targetAccess(operator, db, target.id, { assigning:true })
       if (denial) return denial
       if (roleLevel(role) > highestLevel(operator.user.roles)) return fail(ctx, 403, 2005, '不能赋予高于自己角色级别的角色')
+      if (!matchesExpectedRoles(defined, ctx.body.expected_roles)) return stale(ctx)
       const { roles: next } = await replaceAccountRoles(db, id, role, defined)
       return { code: 0, data: { ...target, roles: next } }
     })
