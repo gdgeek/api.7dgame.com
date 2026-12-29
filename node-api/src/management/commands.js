@@ -1,4 +1,5 @@
-import { grantAccountRoles, replaceAccountRoles } from '../identity/role-assignment.js'
+import { initializeAccount, newAccountTransaction } from '../identity/account-initialization.js'
+import { replaceAccountRoles } from '../identity/role-assignment.js'
 import { hashPassword, isId, now, passwordErrors, randomKey, roleNames } from '../identity/common.js'
 import { revokeUserSessions } from '../identity/auth.js'
 import { fail, integer, invalid, missing, string } from './contract.js'
@@ -33,8 +34,7 @@ async function replaceOrganizations(db, id, ids) {
 
 async function insertUser(db, fields, role, ids = []) {
   const { insertId: id } = await db.query('INSERT INTO user SET ?', [fields])
-  await db.query('INSERT INTO user_info(user_id) VALUES (?)', [id])
-  await grantAccountRoles(db, id, role)
+  await initializeAccount(db, id, role)
   if (ids.length) await replaceOrganizations(db, id, ids)
   return { ...fields, id }
 }
@@ -55,7 +55,7 @@ export async function create(ctx) {
   if (await hasUser(db, body.username)) return conflict(ctx, '用户名已存在')
   try {
     const fields = await userFields(body)
-    const row = await db.transaction(tx => insertUser(tx, fields, 'user', ids))
+    const row = await newAccountTransaction(db, tx => insertUser(tx, fields, 'user', ids))
     return { code: 0, data: await managed(db, row, ['user']) }
   } catch {
     return fail(ctx, 500, 5000, '创建用户失败')
@@ -87,7 +87,7 @@ export async function batch(ctx) {
     else {
       try {
         const fields = await userFields({ ...entry, username })
-        const { id } = await ctx.db.transaction(tx => insertUser(tx, fields, role, ids))
+        const { id } = await newAccountTransaction(ctx.db, tx => insertUser(tx, fields, role, ids))
         results.push({ index, username, success: true, id })
         success++
       } catch {

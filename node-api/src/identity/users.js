@@ -1,4 +1,5 @@
-import { grantAccountRoles, replaceAccountRoles } from './role-assignment.js'
+import { ExistingAccountDataError, initializeAccount, newAccountTransaction } from './account-initialization.js'
+import { replaceAccountRoles } from './role-assignment.js'
 import { error } from '../http.js'
 import { file } from '../assets/models.js'
 import { people, person } from './people.js'
@@ -132,14 +133,12 @@ export async function createAccount(db, username, passwordHash, wxOpenId = null)
   const result = await db.query('INSERT INTO user(username,password_hash,auth_key,status,created_at,updated_at,wx_openid) VALUES(?,?,?,10,?,?,?)',
     [username, passwordHash, randomKey(), now(), now(), wxOpenId])
   const id = result.insertId
-  // Some legacy grants outlive the user. Both callers run inside a
-  // transaction, so reject an occupied ID without deleting old grants.
-  if (await db.one('SELECT item_name FROM auth_assignment WHERE user_id=? LIMIT 1 FOR UPDATE', [String(id)]) ||
-      await db.one('SELECT user_id FROM user_organization WHERE user_id=? LIMIT 1 FOR UPDATE', [id])) {
-    error(403, 'Account registration unavailable.')
+  try {
+    await initializeAccount(db, id, 'user')
+  } catch (cause) {
+    if (cause instanceof ExistingAccountDataError) error(403, 'Account registration unavailable.')
+    throw cause
   }
-  await db.query('INSERT INTO user_info(user_id) VALUES(?)', [id])
-  await grantAccountRoles(db, id, 'user')
   return { id, username }
 }
 
@@ -152,7 +151,7 @@ async function create(ctx) {
   const errors = passwordErrors(ctx.body.password, { username })
   if (errors.length) ctx.error(400, errors[0])
   const hash = await hashPassword(ctx.body.password)
-  return ctx.db.transaction(async db => {
+  return newAccountTransaction(ctx.db, async db => {
     const user = await createAccount(db, username, hash)
     return { access_token: await accessToken(ctx, user), code: 20000 }
   })

@@ -131,6 +131,52 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     await db.query('ALTER TABLE snapshot DROP COLUMN space')
     await assert.rejects(run('db/verify'),/snapshot.space/)
 
+    await t.test('managed accounts preserve prior assignments without inheriting them', async () => {
+      const password = 'FixtureOnly!-' + randomBytes(12).toString('hex') + '7'
+      const actor = { id:2, roles:['admin'] }
+      const statuses = []
+      const ctx = body => ({ db, body, user:actor, status:code => statuses.push(code) })
+      const entry = username => ({ username, password, role:'user' })
+      await db.query("INSERT INTO user (id,username) VALUES (100,'sequence_marker')")
+      await db.query("INSERT INTO auth_item (name,type) VALUES ('fixture_role',1)")
+      await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('fixture_role','101'),('fixture_role','102')")
+      assert.deepEqual(await create(ctx(entry('blocked_create'))), { code:5000, message:'创建用户失败' })
+      const result = await batch(ctx({ users:[entry('blocked_batch'), entry('independent')] }))
+      assert.deepEqual(result.data.results.map(row => [row.username, row.success]), [['blocked_batch', false], ['independent', true]])
+      assert.deepEqual(statuses, [500])
+      assert.deepEqual(await db.query("SELECT username FROM user WHERE id>100"), [{ username:'independent' }])
+      assert.deepEqual(await db.query("SELECT user_id FROM user_info WHERE user_id IN (101,102)"), [])
+      assert.deepEqual(await db.query("SELECT item_name FROM auth_assignment WHERE user_id IN ('101','102')"),
+        [{ item_name:'fixture_role' }, { item_name:'fixture_role' }])
+    })
+
+    await t.test('distinct new accounts can finish their profile checks concurrently', async () => {
+      const ready = Promise.withResolvers()
+      let waiting = 0
+      const timer = setTimeout(() => ready.reject(new Error('Profile writes did not overlap')), 10000)
+      const concurrent = {
+        ...db,
+        transaction: (work, options) => db.transaction(tx => work({
+          ...tx,
+          async query(sql, params) {
+            if (sql.startsWith('INSERT INTO user_info')) {
+              if (++waiting === 2) ready.resolve()
+              await ready.promise
+            }
+            return tx.query(sql, params)
+          },
+        }), options),
+      }
+      try {
+        const responses = await Promise.all(['parallel_a', 'parallel_b'].map(username => create({
+          db:concurrent, status:assert.fail,
+          body:{ username, password:'FixtureOnly!-' + randomBytes(12).toString('hex') + '7' },
+        })))
+        assert.equal(waiting, 2)
+        assert.deepEqual(responses.map(row => row.code), [0, 0])
+      } finally { clearTimeout(timer) }
+    })
+
     await t.test('incomplete role configuration rolls back the failed account only', async () => {
       const role = 'manager'
       await db.query("INSERT INTO user (id,username) VALUES (3,'operator')")

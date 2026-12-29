@@ -31,8 +31,8 @@ test('ambiguous, dangling, inactive and case-folded WeChat credentials cannot mi
   }
 })
 
-test('a new account cannot reuse old role or organization assignments', async () => {
-  for (const table of ['auth_assignment','user_organization']) {
+test('a new account cannot reuse existing roles, organizations or profiles', async () => {
+  for (const table of ['auth_assignment','user_organization','user_info']) {
     const inserted = []
     const db = {
       async query(sql) { inserted.push(sql.split('(')[0]); return {insertId:77} },

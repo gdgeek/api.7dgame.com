@@ -98,11 +98,12 @@ test('opt-in creation commits an ordinary user only after token signing succeeds
     body: { ...body, username: '  ' + body.username + '  ', auth: 'root', roles: ['admin'] },
     db: {
       async one() { return null },
-      async transaction(fn) {
+      async transaction(fn, options) {
+        assert.deepEqual(options, { isolation: 'READ COMMITTED' })
         const pending = []
         const result = await fn({
           async one(sql, params) {
-            assert.match(sql, /FROM (auth_assignment|user_organization) WHERE user_id=\? LIMIT 1 FOR UPDATE$/)
+            assert.match(sql, /FROM (auth_assignment|user_organization|user_info) WHERE user_id=\? LIMIT 1 FOR UPDATE$/)
             assert.equal(String(params[0]), '29')
             return null
           },
