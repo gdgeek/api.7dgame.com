@@ -1,5 +1,6 @@
 import { resourceCounts, moduleCounts } from './dependencies.js'
 import { decoded, revision } from './canonical.js'
+import { tagRelations } from './tag-relations.js'
 import { file, resource, space, withSubtitleAvailability } from '../assets/models.js'
 
 export const publicScene = `EXISTS (SELECT 1 FROM verse_property vp
@@ -100,6 +101,7 @@ export async function serializePage(ctx, type, rows) {
   }
   if (type === 'verse') {
     cache.editable = await editableVerseIds(ctx, rows, { groups:includes('editable') || includes('viewable') })
+    if (extra.includes('tags') || extra.includes('verseTags')) cache.tagRelations = await tagRelations(db, ids, extra)
     cache.public = new Set()
     if (extra.includes('public') || (includes('viewable') && cache.editable.size < rows.length)) {
       const visible = await db.query(`SELECT id FROM verse WHERE id IN (?) AND ${publicScene}`, [ids])
@@ -171,13 +173,13 @@ export async function serialize(ctx, type, row, query = ctx.query, cache = {}) {
     result.author = author ? filterFields(author, nested(query, 'author')) : null
   }
   if (verse && extra.includes('description')) result.description = row.description
-  if (verse && extra.includes('tags')) {
-    const tags = await db.query(`SELECT * FROM tags WHERE id IN (SELECT tags_id FROM verse_tags WHERE verse_id=?)
-      AND (\`key\`<>'public' OR \`key\` IS NULL)`, [id])
-    result.tags = tags.map(tag => filterFields(tag, nested(query, 'tags')))
-  }
-  if (verse && extra.includes('verseTags')) {
-    result.verseTags = (await db.query('SELECT tags_id FROM verse_tags WHERE verse_id=?', [id])).map(link => filterFields(link, nested(query, 'verseTags')))
+  if (verse && (extra.includes('tags') || extra.includes('verseTags'))) {
+    const relations = cache.tagRelations ?? await tagRelations(db, [id], extra)
+    for (const name of ['tags', 'verseTags']) {
+      if (!extra.includes(name)) continue
+      const selection = nested(query, name)
+      result[name] = relations.get(id)[name].map(row => filterFields(row, selection))
+    }
   }
   if (!verse && extra.includes('verseMetas')) {
     result.verseMetas = (await db.query('SELECT * FROM verse_meta WHERE meta_id=?', [id])).map(link => filterFields(link, nested(query, 'verseMetas')))

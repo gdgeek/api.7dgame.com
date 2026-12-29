@@ -77,6 +77,21 @@ const sortFields = {
   verse_space: ['id', 'created_at', 'verse_id', 'space_id']
 }
 
+// MySQL can choose different plans for successive LIMIT offsets. Finish
+// every non-unique sort with the primary key in the same direction.
+function pageOrder(type, managed, sort) {
+  if (type === 'verse_space') return 'verse_space.id DESC'
+  const fields = typeof sort === 'string' ? sort.split(',') : []
+  for (const field of fields) {
+    const key = field.replace(/^-/, '')
+    if (!sortFields[type].includes(key)) continue
+    const direction = field.startsWith('-') ? 'DESC' : 'ASC'
+    const column = type + '.`' + key + '` ' + direction
+    return key === 'id' ? column : column + ', ' + type + '.id ' + direction
+  }
+  return type + (managed ? '.id DESC' : '.id ASC')
+}
+
 export async function list(ctx, type, scope = 'index') {
   const { db, query: q, params, user } = ctx
   const detail = scope.endsWith('-scene') || scope === 'view'
@@ -147,10 +162,7 @@ export async function list(ctx, type, scope = 'index') {
   const total = Number((await db.one('SELECT COUNT(*) AS total' + from, values)).total)
   const { limit, offset } = ctx.paginate(total, 20, managed ? 100 : 50)
   if (!total) return []
-  const fields = typeof q.sort === 'string' ? q.sort.split(',') : []
-  const sort = fields.map(s => [s.replace(/^-/, ''), s.startsWith('-') ? 'DESC' : 'ASC']).find(([k]) => sortFields[type].includes(k))
-  let order = managed || type === 'verse_space' ? ' ORDER BY ' + type + '.id DESC' : ''
-  if (sort && type !== 'verse_space') order = ` ORDER BY ${type}.\`${sort[0]}\` ${sort[1]}`
+  const order = ' ORDER BY ' + pageOrder(type, managed, q.sort)
   const rows = await db.query(select + order + ' LIMIT ? OFFSET ?', [...values, limit, offset])
   if (type === 'verse' || type === 'meta') return serializePage(ctx, type, rows)
   return rows.map(row => filterFields(row, q))
