@@ -21,6 +21,20 @@ export async function editable(ctx, type, row) {
     JOIN group_verse v ON v.group_id=u.group_id WHERE u.user_id=? AND v.verse_id=? LIMIT 1`, [ctx.user.id, row.id]))
 }
 
+// Both list pages and bulk writes use the same owner and group rules.
+// A writer must hold the relevant memberships until its transaction ends.
+export async function editableVerseIds(ctx, rows, { groups = true, lock = false } = {}) {
+  if (!ctx.user || Number(ctx.user.id) <= 0) return new Set()
+  const owned = rows.filter(row => Number(row.author_id) === Number(ctx.user.id))
+  const ids = new Set(owned.map(row => row.id))
+  if (!groups || owned.length === rows.length) return ids
+  const sql = `SELECT DISTINCT v.verse_id FROM group_verse v JOIN group_user u ON u.group_id=v.group_id
+    WHERE u.user_id=? AND v.verse_id IN (?)`
+  const shared = await ctx.db.query(sql + (lock ? ' LOCK IN SHARE MODE' : ''), [ctx.user.id, rows.map(row => row.id)])
+  for (const row of shared) ids.add(row.verse_id)
+  return ids
+}
+
 export async function assertEditable(ctx, type, row) {
   if (!await editable(ctx, type, row)) {
     ctx.error(403, 'You are not allowed to modify this ' + (type === 'verse' ? 'scene' : 'entity'))
@@ -85,13 +99,7 @@ export async function serializePage(ctx, type, rows) {
     cache.codes = new Map(codeRows.map(row => [row[type + '_id'], row]))
   }
   if (type === 'verse') {
-    const owned = rows.filter(row => Number(row.author_id) === Number(ctx.user.id))
-    cache.editable = new Set(owned.map(row => row.id))
-    if (owned.length !== rows.length && (includes('editable') || includes('viewable'))) {
-      const groups = await db.query(`SELECT DISTINCT v.verse_id FROM group_verse v JOIN group_user u ON u.group_id=v.group_id
-        WHERE u.user_id=? AND v.verse_id IN (?)`, [ctx.user.id, ids])
-      for (const row of groups) cache.editable.add(row.verse_id)
-    }
+    cache.editable = await editableVerseIds(ctx, rows, { groups:includes('editable') || includes('viewable') })
     cache.public = new Set()
     if (extra.includes('public') || (includes('viewable') && cache.editable.size < rows.length)) {
       const visible = await db.query(`SELECT id FROM verse WHERE id IN (?) AND ${publicScene}`, [ids])
