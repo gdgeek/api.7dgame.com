@@ -6,12 +6,14 @@ export function exactInteger(value, source) {
   if (number >= -9223372036854775808n && number <= 9223372036854775807n) return number
 }
 
-// Imports clone and remap identifiers, so use cloneable BigInts internally.
-// Only convert them back to JSON numbers at the serialization boundary.
-export function parseIntegerJson(text) {
+// Use cloneable BigInts internally and raw numeric literals in HTTP responses.
+export function parseIntegerJson(text, { raw = false } = {}) {
   if (!/\d{16}/.test(text)) return JSON.parse(text)
   return JSON.parse(text, (key, value, context) => {
-    if (typeof value === 'number') return exactInteger(value, context.source) ?? value
+    if (typeof value === 'number') {
+      const integer = exactInteger(value, context.source)
+      if (integer !== undefined) return raw ? JSON.rawJSON(context.source) : integer
+    }
     return value
   })
 }

@@ -1,4 +1,7 @@
 import { canonical, timestamp, validUuid } from './canonical.js'
+import { parseIntegerJson } from '../json-integers.js'
+import { isEncodableJson } from '../mysql-json.js'
+import { textError } from '../mysql-text.js'
 
 // Evidence is caller-reported. Persist plans and checkpoints only. No tools execute here.
 const tools = new Set([
@@ -21,6 +24,7 @@ function uuid(ctx, value) {
 }
 
 function encode(ctx, value, max) {
+  if (!isEncodableJson(value, { depth: 62, integers: true })) ctx.error(400, 'Invalid task JSON')
   let data
   try { data = canonical(value, 61) } catch (e) {
     if (e instanceof RangeError) ctx.error(400, 'Invalid task JSON')
@@ -37,14 +41,15 @@ async function get(ctx, id, lock = false) {
 }
 
 function publicRow(row) {
-  return { taskId: row.task_id, name: row.name, revision: row.revision, plan: JSON.parse(row.plan), progress: JSON.parse(row.progress),
+  return { taskId: row.task_id, name: row.name, revision: row.revision,
+    plan: parseIntegerJson(row.plan, { raw: true }), progress: parseIntegerJson(row.progress, { raw: true }),
     leaseUntil: row.lease_until, updatedAt: row.updated_at, persistence: 'server', resultEvidence: 'client_reported; verify writes using server operation receipts' }
 }
 
 async function create(ctx) {
   const { taskId, name, steps } = ctx.body
   const id = uuid(ctx, taskId)
-  if (typeof name !== 'string' || !name.trim() || Array.from(name).length > 120 || !Array.isArray(steps) || !steps.length || steps.length > 30) {
+  if (textError(name, 120) || !name.trim() || !Array.isArray(steps) || !steps.length || steps.length > 30) {
     ctx.error(400, 'Invalid task plan')
   }
   const keys = new Set()

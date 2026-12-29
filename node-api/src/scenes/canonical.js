@@ -85,6 +85,7 @@ function quoted(v) {
 const canonicalDepth = 512
 export function canonical(value, limit = canonicalDepth) {
   if (limit < 0) throw new RangeError('JSON depth exceeded')
+  if (typeof value === 'bigint') return String(value)
   if (value === null || typeof value !== 'object' || JSON.isRawJSON(value)) return quoted(value)
   if (numeric in value) return value[numeric]
   if (Array.isArray(value)) return '[' + value.map(v => canonical(v, limit - 1)).join(',') + ']'

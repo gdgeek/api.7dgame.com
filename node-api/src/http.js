@@ -182,6 +182,9 @@ async function multipart(ctx, limit) {
   ctx.body = parse(fields.toString())
 }
 
+// Only these writers can carry signed 64-bit numbers through serialization.
+const integerRoutes = new Set(['v1/scene-package/import', 'v1/authoring-task/create', 'v1/authoring-task/checkpoint'])
+
 export async function readBody(ctx) {
   const { req } = ctx
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return
@@ -204,7 +207,7 @@ export async function readBody(ctx) {
   ctx.rawBody = Buffer.concat(chunks)
   if (control || !length) return
   if (type === 'application/json') {
-    const parseBody = ctx.route === 'v1/scene-package/import' ? parseIntegerJson : JSON.parse
+    const parseBody = integerRoutes.has(ctx.route) ? parseIntegerJson : JSON.parse
     try { ctx.body = parseBody(ctx.rawBody.toString()) ?? {} }
     catch { error(400, 'Invalid JSON data in request body: Syntax error.') }
   } else if (type === 'application/x-www-form-urlencoded') ctx.body = parse(ctx.rawBody.toString())
