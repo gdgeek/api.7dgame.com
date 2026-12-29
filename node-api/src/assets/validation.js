@@ -51,7 +51,7 @@ function finiteNumbers(value) {
   return true
 }
 
-export function validateAssetJson({ table, json = [] }, row, values, invalid) {
+export function validateAssetJson({ table, json = [] }, row, values, invalid, options) {
   for (const key of json) {
     const value = values[key]
     if (value == null) continue
@@ -60,6 +60,6 @@ export function validateAssetJson({ table, json = [] }, row, values, invalid) {
       (table === 'resource' && key === 'info' && measuredResource(row.type))
     )
     const validate = encoded ? finiteNumbers : table === 'meta' ? isRevisionJson : isStorableJson
-    if (!validate(value)) invalid(key, '必须是有效的 JSON。')
+    if (!validate(value, options)) invalid(key, '必须是有效的 JSON。')
   }
 }

@@ -10,7 +10,7 @@ import { syncMetaResources, syncVerseMetas, verseResources, viewable } from '../
 import { decoded } from '../scenes/canonical.js'
 import { parseIntegerJson, stringifyIntegerJson } from '../json-integers.js'
 import { file, pick } from './models.js'
-import { initialize } from './initialization.js'
+import { packageResourceInfo, remap } from './package-data.js'
 import { placementErrors } from '../scenes/dependencies.js'
 import { fillFileAttributes } from './crud.js'
 import { requireManagement } from './access.js'
@@ -18,7 +18,7 @@ import { assertFields } from './validation.js'
 import { checkImportCode, checkImportText, importName, validate, version } from './package-fields.js'
 import { downloadRange } from './storage.js'
 
-export { importName }
+export { importName, remap }
 
 const maxSceneSize = 64 * 1024 * 1024
 const inflate = promisify(inflateRaw)
@@ -134,30 +134,6 @@ function batchTimestamp() {
   return '_' + new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 19).replace('T', '_').replaceAll(':', '-')
 }
 
-// IdRemapper treats numeric strings and UUIDs as eligible only for meta_id.
-// A string-valued resource may be a URL or an external key and is left intact.
-export function remap(input, resources, metas) {
-  let parsed = input
-  if (typeof input === 'string') {
-    try { parsed = parseIntegerJson(input) } catch { return input }
-  }
-  if (!parsed || typeof parsed !== 'object') return input
-  const result = structuredClone(parsed)
-  const queue = [result]
-  while (queue.length) {
-    const current = queue.pop()
-    for (const [key, value] of Object.entries(current)) {
-      const numeric = typeof value === 'bigint' || Number.isInteger(value)
-      if (value && typeof value === 'object') queue.push(value)
-      else if (key === 'resource' && numeric) current[key] = resources.get(String(value)) ?? value
-      else if (key === 'meta_id' && metas && (numeric || typeof value === 'string')) {
-        current[key] = metas.get(String(value)) ?? value
-      }
-    }
-  }
-  return result
-}
-
 async function addCode(ctx, type, id, code) {
   if (!code || !Object.keys(code).length) return
   const fields = pick(code, ['lua', 'js', 'blockly'])
@@ -197,14 +173,12 @@ async function insertScene(ctx, data) {
 
   for (const mapping of mappings) {
     if (String(mapping.type).trim().toLowerCase() === 'subtitle') await requireManagement(ctx)
-    const source = { type: mapping.type, info: mapping.info }
     const name = importName(mapping.name)
-    const issue = initialize(source)
-    if (issue) ctx.error(422, 'Resource ' + name + ': ' + issue)
+    const info = packageResourceInfo(ctx, name, { type: mapping.type, info: mapping.info })
     await checkImportText(ctx, 'resource', { name, type: mapping.type })
     const { insertId } = await db.query('INSERT INTO resource SET ?', [{
       ...ownership, uuid: randomUUID(), name, type: mapping.type,
-      info: json(source.info), file_id: mapping.fileId, image_id: await createFile(mapping.image)
+      info: json(info), file_id: mapping.fileId, image_id: await createFile(mapping.image)
     }])
     resourceUuids.set(String(mapping.originalUuid), insertId)
     if (mapping.originalId != null) resourceNumbers.set(String(mapping.originalId), insertId)
@@ -221,7 +195,8 @@ async function insertScene(ctx, data) {
     const fields = {
       ...ownership, uuid: randomUUID(), title: importName(meta.title, timestamp), prefab: Number(meta.prefab ?? 0),
       image_id: await createFile(meta.image),
-      data: json(remap(meta.data, resourceIds)), events: json(remap(meta.events, resourceIds))
+      data: json(remap(meta.data, resourceIds, null, 'meta.data')),
+      events: json(remap(meta.events, resourceIds, null, 'meta.events'))
     }
     const issues = await placementErrors(db, 'meta', fields.data)
     if (issues.length) ctx.error(422, issues[0])
@@ -233,7 +208,7 @@ async function insertScene(ctx, data) {
     // Yii Meta::afterSave rebuilds the links from the final remapped JSON.
     await syncMetaResources(ctx, { id: insertId, data: fields.data })
   }
-  const sceneData = json(remap(verse.data, resourceIds, new Map([...metaNumbers, ...metaUuids])))
+  const sceneData = json(remap(verse.data, resourceIds, new Map([...metaNumbers, ...metaUuids]), 'verse.data'))
   const issues = await placementErrors(db, 'verse', sceneData)
   if (issues.length) ctx.error(422, issues[0])
   await db.query('UPDATE verse SET data=? WHERE id=?', [sceneData, verseId])
