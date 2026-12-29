@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { exactInteger } from '../json-integers.js'
+import { isStorableJson } from '../mysql-json.js'
 
 export const validUuid = value => typeof value === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value)
 export const digest = value => 'sha256:' + createHash('sha256').update(value).digest('hex')
@@ -74,10 +75,12 @@ export function canonical(value, limit = canonicalDepth) {
 
 // Encoded JSON in a scene field is unwrapped when deriving its revision.
 // Reserve the same two levels for the revision object and its attributes.
-export function canReviseEncodedJson(text) {
+export function isRevisionJson(input) {
+  if (!isStorableJson(input)) return false
+  if (typeof input !== 'string') return true
   try {
-    const value = decoded(text, false, true)
-    if (value !== text) canonical(value, canonicalDepth - 2)
+    const value = decoded(input, false, true)
+    if (value !== input) canonical(value, canonicalDepth - 2)
     return true
   } catch (error) {
     if (error instanceof RangeError) return false

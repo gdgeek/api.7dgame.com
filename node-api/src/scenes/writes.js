@@ -1,11 +1,11 @@
-import { canonical, columnJSON, hash, requestData, revision, timestamp, validUuid } from './canonical.js'
+import { canonical, hash, requestData, revision, timestamp, validUuid } from './canonical.js'
 import { assertEditable, codeRow, editable, serialize, syncMetaResources, syncVerseMetas } from './models.js'
 import { created } from './bindings.js'
 import { positive } from './listing.js'
 import { checkStorage, publish } from './publication.js'
-import { placementErrors } from './dependencies.js'
-import { fileLinkWrite, validFileLink } from '../assets/file-link-write.js'
-import { columnTextError, fitsTextBytes } from '../mysql-text.js'
+import { sceneFields } from './fields.js'
+import { fileLinkWrite } from '../assets/file-link-write.js'
+import { fitsTextBytes } from '../mysql-text.js'
 
 const publicationFields = ['snapshotId', 'publicationVersionId', 'contentHash', 'schemaVersion', 'language']
 const copyPublication = source => Object.fromEntries(publicationFields.filter(k => source[k] != null).map(k => [k, source[k]]))
@@ -102,66 +102,29 @@ export async function operation(ctx, type) {
   return JSON.parse(op.receipt)
 }
 
-async function attributes(ctx, type, payload, row = {}) {
-  const { body } = ctx
-  const fields = { updater_id: ctx.user.id }
-  const errors = {}
-  if (!row.id) fields.author_id = ctx.user.id
-  if (type === 'meta') fields.prefab = 0
-  const strings = type === 'meta' ? ['uuid', 'title'] : ['name', 'uuid', 'description']
-  const name = 'name' in body ? body.name : row.name
-  if (type === 'verse' && (name == null || (typeof name === 'string' && !name.trim()))) errors.name = ['名字不能为空。']
-  // Yii validates supplied foreign keys before BlameableBehavior records the
-  // actor. Only the original verse create path loads author_id from the user.
-  const references = { author_id:'Author ID', updater_id:'Updater ID', image_id:'Image ID' }
-  const ids = {}
-  for (const [key,label] of Object.entries(references)) {
-    if (key === 'author_id' && (row.id || type !== 'verse' || ctx.req.headers['idempotency-key'] != null)) continue
-    const value = body[key]
-    if (value == null || value === '') continue
-    if (!['string','number'].includes(typeof value) || !/^\s*[+-]?\d+\s*$/.test(value)) errors[key] = [label + '必须是整数。']
-    else ids[key] = Number(value)
+// Only decoding and fingerprinting input can turn a range error into a 400.
+// Database and revision failures from existing records must remain visible.
+function encodeInput(ctx, kind, encode) {
+  try {
+    return encode()
+  } catch (error) {
+    if (error instanceof RangeError) ctx.error(400, 'Invalid ' + kind + ' data; nothing was saved')
+    throw error
   }
-  for (const key of strings) {
-    if (!Object.hasOwn(body, key)) continue
-    const value = body[key]
-    const label = key === 'name' ? '名字' : key[0].toUpperCase() + key.slice(1)
-    const issue = value == null ? null : await columnTextError(ctx.db, type, key, value)
-    if (issue) errors[key] = [label + issue]
-    else fields[key] = value
-  }
-  if (fields.uuid && fields.uuid !== row.uuid && await ctx.db.one(`SELECT id FROM ${type} WHERE uuid=? AND id<>?`, [fields.uuid, row.id ?? 0])) {
-    errors.uuid = ['Uuid的值"' + fields.uuid + '"已经被占用了。']
-  }
-  for (const key of ['author_id','image_id','updater_id']) {
-    if (ids[key] == null) continue
-    const valid = key === 'image_id' ? await validFileLink(ctx, ids[key]) :
-      await ctx.db.one('SELECT id FROM user WHERE id=?', [ids[key]])
-    if (!valid) errors[key] = [references[key] + '是无效的。']
-  }
-  if ('image_id' in body) fields.image_id = ids.image_id ?? null
-  if ('data' in body) {
-    const issues = await placementErrors(ctx.db, type, body.data, row.data)
-    if (issues.length) errors.data = issues
-  }
-  for (const key of type === 'verse' ? ['info', 'data'] : ['info', 'data', 'events']) {
-    if (key in body) fields[key] = payload[key] == null ? null : columnJSON(payload[key])
-  }
-  if (row.id && typeof body.created_at === 'string') fields.created_at = body.created_at
-  if (type === 'verse' && typeof body.updated_at === 'string') fields.updated_at = body.updated_at
-  return { fields, errors }
 }
 
 export async function create(ctx, type) {
   const key = ctx.req.headers['idempotency-key']
-  const body = requestData(ctx)
+  const body = encodeInput(ctx, 'creation', () => requestData(ctx))
   let op, fingerprint
   if (key != null) {
     op = creationKey(ctx, key)
     if ('if-match' in ctx.req.headers) ctx.error(400, 'New objects do not accept If-Match')
     if (!validUuid(ctx.body.uuid)) ctx.error(400, 'New objects require a stable UUID')
-    if (Buffer.byteLength(canonical(body)) > 2097152) ctx.error(400, 'Creation data too large')
-    fingerprint = hash([type, 'create', body])
+    fingerprint = encodeInput(ctx, 'creation', () => {
+      if (Buffer.byteLength(canonical(body)) > 2097152) ctx.error(400, 'Creation data too large')
+      return hash([type, 'create', body])
+    })
     const previous = await operationRow(ctx, op)
     if (previous) return replayCreate(ctx, type, previous, fingerprint)
   }
@@ -170,7 +133,7 @@ export async function create(ctx, type) {
       const { db } = tx
       // Reserve the actor's key first. Other transactions cannot observe it until commit.
       if (op) await record(tx, op, fingerprint, { targetType: type, targetId: 0, action: 'create' })
-      const { fields, errors } = await attributes(tx, type, body)
+      const { fields, errors } = await sceneFields(tx, type, body)
       if (Object.keys(errors).length) {
         if (errors.data && (op || type === 'meta')) ctx.error(422, errors.data[0])
         if (op) ctx.error(400, 'Invalid creation data; nothing was saved')
@@ -242,7 +205,7 @@ async function saveCode(ctx, type, id) {
 }
 
 async function save(ctx, type, row, payload) {
-  const { fields, errors } = await attributes(ctx, type, payload, row)
+  const { fields, errors } = await sceneFields(ctx, type, payload, row)
   if (errors.data) ctx.error(422, errors.data[0])
   if (Object.keys(errors).length) ctx.error(400, 'Invalid editor data; nothing was saved')
   await ctx.db.query(`UPDATE ${type} SET ?` + (type === 'meta' ? ',updated_at=NOW()' : '') + ' WHERE id=?', [fields, row.id])
@@ -262,7 +225,7 @@ function metadataOnly(ctx) {
 
 export async function write(ctx, type, action) {
   const id = positive(ctx, ctx.params.id ?? ctx.query.id, 'id')
-  let body = requestData(ctx)
+  let body = encodeInput(ctx, 'editor', () => requestData(ctx))
   if (action === 'publish') {
     const language = ctx.query.cl ?? 'lua'
     if (!['lua', 'js'].includes(language)) ctx.error(400, 'Unsupported publication language')
@@ -273,7 +236,7 @@ export async function write(ctx, type, action) {
   }
   const [operationId, expected] = headers(ctx)
   if (action === 'publish') await checkStorage(ctx)
-  const fingerprint = operationId && hash([type, id, action, expected, body])
+  const fingerprint = operationId && encodeInput(ctx, 'editor', () => hash([type, id, action, expected, body]))
   const allowMetadata = type === 'verse' && action === 'save' && await ctx.can('root')
   try {
     const files = action === 'publish' || action === 'save_code' ? [] : [ctx.body.image_id]

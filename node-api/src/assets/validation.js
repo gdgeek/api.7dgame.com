@@ -1,6 +1,6 @@
 import { isStorableJson } from '../mysql-json.js'
 import { textError } from '../mysql-text.js'
-import { canReviseEncodedJson } from '../scenes/canonical.js'
+import { isRevisionJson } from '../scenes/canonical.js'
 import { measuredResource } from './initialization.js'
 
 // Import and campus inserts bypass CRUD. Apply the same Yii scalar rules before
@@ -59,9 +59,7 @@ export function validateAssetJson({ table, json = [] }, row, values, invalid) {
       (table === 'space' && key === 'data') ||
       (table === 'resource' && key === 'info' && measuredResource(row.type))
     )
-    const valid = encoded ? finiteNumbers(value) : isStorableJson(value)
-    if (!valid || (table === 'meta' && typeof value === 'string' && !canReviseEncodedJson(value))) {
-      invalid(key, '必须是有效的 JSON。')
-    }
+    const validate = encoded ? finiteNumbers : table === 'meta' ? isRevisionJson : isStorableJson
+    if (!validate(value)) invalid(key, '必须是有效的 JSON。')
   }
 }
