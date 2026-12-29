@@ -1,4 +1,5 @@
 import { ExistingAccountDataError, initializeAccount, newAccountTransaction } from './account-initialization.js'
+import { AccountConflict, findUsername, writeAccountRow } from './account-conflict.js'
 import { replaceAccountRoles } from './role-assignment.js'
 import { error } from '../http.js'
 import { file } from '../assets/models.js'
@@ -130,7 +131,8 @@ function internal(probe) {
 }
 
 export async function createAccount(db, username, passwordHash, wxOpenId = null) {
-  const result = await db.query('INSERT INTO user(username,password_hash,auth_key,status,created_at,updated_at,wx_openid) VALUES(?,?,?,10,?,?,?)',
+  const result = await writeAccountRow(db, { username },
+    'INSERT INTO user(username,password_hash,auth_key,status,created_at,updated_at,wx_openid) VALUES(?,?,?,10,?,?,?)',
     [username, passwordHash, randomKey(), now(), now(), wxOpenId])
   const id = result.insertId
   try {
@@ -147,14 +149,20 @@ async function create(ctx) {
   if (sharedWritePhase(ctx.env) !== 'off' || !enabled(ctx.env.ENABLE_LEGACY_PERSON_CREATE)) ctx.error(403, '旧版人员创建已停用')
   const username = typeof ctx.body.username === 'string' ? ctx.body.username.trim() : ''
   if ([...username].length < 2 || [...username].length > 255) ctx.error(400, 'Invalid username.')
-  if (await ctx.db.one('SELECT id FROM user WHERE username=?', [username])) ctx.error(400, 'This username has already been taken.')
+  const taken = () => ctx.error(400, 'This username has already been taken.')
+  if (await findUsername(ctx.db, username)) taken()
   const errors = passwordErrors(ctx.body.password, { username })
   if (errors.length) ctx.error(400, errors[0])
   const hash = await hashPassword(ctx.body.password)
-  return newAccountTransaction(ctx.db, async db => {
-    const user = await createAccount(db, username, hash)
-    return { access_token: await accessToken(ctx, user), code: 20000 }
-  })
+  try {
+    return await newAccountTransaction(ctx.db, async db => {
+      const user = await createAccount(db, username, hash)
+      return { access_token: await accessToken(ctx, user), code: 20000 }
+    })
+  } catch (error) {
+    if (error instanceof AccountConflict) taken()
+    throw error
+  }
 }
 
 function admin(handler) {

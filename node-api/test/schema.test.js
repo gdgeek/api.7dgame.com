@@ -10,7 +10,7 @@ import { connect } from '../src/database.js'
 import { can } from '../src/identity/rbac.js'
 import { userRoutes } from '../src/identity/users.js'
 import { users } from '../src/management/queries.js'
-import { batch, changeRole, create } from '../src/management/commands.js'
+import { batch, changeRole, create, update } from '../src/management/commands.js'
 import { runConsole } from '../src/console/index.js'
 import { databasePlan } from '../src/console/schema.js'
 
@@ -175,6 +175,30 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         assert.equal(waiting, 2)
         assert.deepEqual(responses.map(row => row.code), [0, 0])
       } finally { clearTimeout(timer) }
+    })
+
+    await t.test('late username and email conflicts preserve each account endpoint response', async () => {
+      const password = 'LocalOnly!-' + randomBytes(12).toString('hex') + '7'
+      const email = 'taken@example.invalid'
+      await db.query('UPDATE user SET email=? WHERE id=1', [email])
+      await db.query("UPDATE user SET email='original@example.invalid',email_verified_at=123 WHERE id=2")
+      const statuses = []
+      // The outer preflight cannot see a competing commit yet. All writes
+      // and reads in the transaction use the actual MySQL connection.
+      const stale = { ...db, one:async () => null }
+      const ctx = body => ({ db:stale, body, user:{ roles:['root'] }, status:code => statuses.push(code) })
+      const duplicate = { username:'FIXTURE_ONE', password, role:'user' }
+      assert.deepEqual(await create(ctx(duplicate)), { code:4002, message:'用户名已存在' })
+      const group = await batch(ctx({ users:[duplicate, { ...duplicate, username:'other_row' }] }))
+      assert.equal(group.data.results[0].error, '用户名已存在')
+      assert.equal(group.data.results[1].success, true)
+      const conflict = { code:4002, message:'用户名或邮箱已存在' }
+      assert.deepEqual(await create(ctx({ username:'unused', password, email })), conflict)
+      assert.deepEqual(await update(ctx({ id:2, email })), conflict)
+      assert.deepEqual(statuses, [409, 409, 409])
+      assert.equal(await db.one("SELECT id FROM user WHERE username='unused'"), null)
+      assert.deepEqual(await db.one('SELECT email,email_verified_at FROM user WHERE id=2'),
+        { email:'original@example.invalid', email_verified_at:123 })
     })
 
     await t.test('incomplete role configuration rolls back the failed account only', async () => {

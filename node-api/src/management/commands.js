@@ -1,4 +1,5 @@
 import { initializeAccount, newAccountTransaction } from '../identity/account-initialization.js'
+import { AccountConflict, findUsername, writeAccountRow } from '../identity/account-conflict.js'
 import { replaceAccountRoles } from '../identity/role-assignment.js'
 import { hashPassword, isId, now, passwordErrors, randomKey, roleNames } from '../identity/common.js'
 import { revokeUserSessions } from '../identity/auth.js'
@@ -9,9 +10,7 @@ import { managed } from './queries.js'
 const levels = new Map([['root', 4], ['admin', 3], ['manager', 2], ['user', 1]])
 const level = roles => Math.max(0, ...roles.map(r => levels.get(r) ?? 0))
 const optional = value => string(value).trim() || null
-const hasUser = (db, name) => db.one('SELECT id FROM user WHERE username=?', [name])
-
-const conflict = (ctx, msg) => fail(ctx, 409, 4002, msg)
+const conflict = (ctx, field) => fail(ctx, 409, 4002, field === 'username' ? '用户名已存在' : '用户名或邮箱已存在')
 const weak = (ctx, errors) => fail(ctx, 400, 4003, '密码不符合要求', { errors })
 
 async function organizationIds(ctx, { updating = false, tx } = {}) {
@@ -30,7 +29,7 @@ async function organizationIds(ctx, { updating = false, tx } = {}) {
 }
 
 async function insertUser(db, fields, role, ids = []) {
-  const { insertId: id } = await db.query('INSERT INTO user SET ?', [fields])
+  const { insertId: id } = await writeAccountRow(db, fields, 'INSERT INTO user SET ?', [fields])
   await initializeAccount(db, id, role)
   await addMemberships(db, id, ids)
   return { ...fields, id }
@@ -49,12 +48,13 @@ export async function create(ctx) {
   if (!string(body.username) || !string(body.password)) return invalid(ctx, '用户名和密码不能为空')
   const errors = passwordErrors(body.password, { username: body.username, email: optional(body.email) })
   if (errors.length) return weak(ctx, errors)
-  if (await hasUser(db, body.username)) return conflict(ctx, '用户名已存在')
+  if (await findUsername(db, body.username)) return conflict(ctx, 'username')
   try {
     const fields = await userFields(body)
     const row = await newAccountTransaction(db, tx => insertUser(tx, fields, 'user', ids))
     return { code: 0, data: await managed(db, row, ['user']) }
-  } catch {
+  } catch (error) {
+    if (error instanceof AccountConflict) return conflict(ctx, error.field)
     return fail(ctx, 500, 5000, '创建用户失败')
   }
 }
@@ -80,15 +80,15 @@ export async function batch(ctx) {
     if (errors.length) problem(errors.join('；'))
     else if (!levels.has(role) || role === 'root') problem('角色无效或不允许分配 root')
     else if (levels.get(role) > operator) problem('不能分配高于自身的角色')
-    else if (await hasUser(ctx.db, username)) problem('用户名已存在')
+    else if (await findUsername(ctx.db, username)) problem('用户名已存在')
     else {
       try {
         const fields = await userFields({ ...entry, username })
         const { id } = await newAccountTransaction(ctx.db, tx => insertUser(tx, fields, role, ids))
         results.push({ index, username, success: true, id })
         success++
-      } catch {
-        problem('创建用户失败')
+      } catch (error) {
+        problem(error instanceof AccountConflict && error.field === 'username' ? '用户名已存在' : '创建用户失败')
       }
     }
   }
@@ -144,7 +144,7 @@ export async function update(ctx) {
       }
       if (Object.keys(changes).length) {
         changes.updated_at = now()
-        await tx.query('UPDATE user SET ? WHERE id=?', [changes, id])
+        await writeAccountRow(tx, { email:changes.email, id }, 'UPDATE user SET ? WHERE id=?', [changes, id])
         await tx.query('INSERT INTO user_info(user_id) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM user_info WHERE user_id=?)', [id, id])
       }
       if (ids !== null) await replaceMemberships(tx, id, ids)
@@ -152,7 +152,8 @@ export async function update(ctx) {
       if (passwordHash) await revokeUserSessions({ ...ctx, db: tx }, id)
       return { code: 0, data }
     }, { isolation: 'READ COMMITTED' })
-  } catch {
+  } catch (error) {
+    if (error instanceof AccountConflict) return conflict(ctx, error.field)
     return fail(ctx, 500, 5000, '更新用户失败')
   }
 }
