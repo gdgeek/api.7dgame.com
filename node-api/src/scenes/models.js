@@ -4,7 +4,7 @@ import { spacesByVerse } from './space-relations.js'
 import { metasByVerse, resourcesByVerse } from './verse-contents.js'
 import { definedRolesByUser } from '../identity/role-queries.js'
 import { resourceCounts, moduleCounts } from './dependencies.js'
-import { decoded, revision } from './canonical.js'
+import { decoded, legacySceneData, revision } from './canonical.js'
 import { tagRelations } from './tag-relations.js'
 import { file, space } from '../assets/models.js'
 
@@ -168,7 +168,7 @@ export async function serialize(ctx, type, row, query = ctx.query, cache = {}) {
   const info = decoded(row.info, true)
   const data = decoded(row.data, true)
   const values = verse
-    ? { id, author_id, created_at, name: row.name, uuid, description: row.description, info, data: decoded(data) }
+    ? { id, author_id, created_at, name: row.name, uuid, description: row.description, info, data: legacySceneData(data) }
     : { id, image_id, uuid, events: decoded(row.events, true), title: row.title, prefab: row.prefab, data, info, created_at, updated_at }
   const result = filterFields({ ...values, serverRevision: null, editable: null, viewable: null, ...(!verse && { resources: [] }) }, query)
   const codeKey = verse ? 'verseCode' : 'metaCode'

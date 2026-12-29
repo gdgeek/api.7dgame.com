@@ -3,6 +3,19 @@ import { decoded, hash } from './canonical.js'
 
 const children = collection => collection && typeof collection === 'object' ? Object.values(collection) : []
 
+// References only accept safe integer IDs. Parsing without a recursive
+// reviver keeps unrelated, deeply nested legacy fields out of this walk.
+function referenceData(value) {
+  for (let layer = 0; layer < 2 && typeof value === 'string'; layer++) {
+    try { value = JSON.parse(value) }
+    catch (err) {
+      if (err instanceof SyntaxError) break
+      throw err
+    }
+  }
+  return value
+}
+
 function increment(counts, value, resource) {
   if (typeof value === 'string') {
     if (resource) {
@@ -17,7 +30,7 @@ function increment(counts, value, resource) {
 // Meta2Resources counts duplicate references, including legacy typed fields
 // and top-level ImageTarget addons. A clone introduces another placement.
 export function resourceCounts(data) {
-  const root = decoded(decoded(data))
+  const root = referenceData(data)
   const counts = new Map()
   const pending = [root]
   while (pending.length) {
@@ -40,7 +53,7 @@ export function resourceCounts(data) {
 
 export function moduleCounts(data) {
   const counts = new Map()
-  const modules = decoded(decoded(data))?.children?.modules
+  const modules = referenceData(data)?.children?.modules
   for (const item of children(modules)) increment(counts, item?.parameters?.meta_id, false)
   return counts
 }

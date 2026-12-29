@@ -10,9 +10,14 @@ export const timestamp = () => Math.floor(Date.now() / 1000)
 // Yii parses request arrays and native JSON columns with json_decode(..., true).
 // Preserve distinctions required by JSON_PRESERVE_ZERO_FRACTION for revisions.
 const numeric = Symbol('PHP number')
+function finiteNumber(value) {
+  if (!Number.isFinite(value)) throw new RangeError('Invalid number')
+  return value
+}
+
 function phpNumber(value, source) {
   if (Number.isSafeInteger(value) && !/[.eE]/.test(source)) return value
-  if (!Number.isFinite(value)) throw new RangeError('Invalid number')
+  finiteNumber(value)
   if (Object.is(value, -0)) return { [numeric]: '-0.0' }
   if (value !== 0 && (Math.abs(value) < 1e-4 || Math.abs(value) >= 1e17)) {
     return { [numeric]: value.toExponential().replace(/^(-?\d)e/, '$1.0e') }
@@ -28,20 +33,34 @@ function assocValue(value) {
   return value
 }
 
-export function decoded(value, associate = false, keepNumbers = false) {
+function decode(value, associate, number) {
   if (typeof value !== 'string') return value
   try {
     return JSON.parse(value, (key, v, context) => {
       if (typeof v === 'number') {
         const { source } = context
         if (exactInteger(v, source) !== undefined) return JSON.rawJSON(source)
-        return keepNumbers ? phpNumber(v, source) : v
+        return number ? number(v, source) : v
       }
       return associate ? assocValue(v) : v
     })
   } catch (error) {
     if (error instanceof SyntaxError) return value
     throw error
+  }
+}
+
+export function decoded(value, associate = false, keepNumbers = false) {
+  return decode(value, associate, keepNumbers ? phpNumber : null)
+}
+
+// A legacy scene can hold a second JSON document inside a JSON string.
+// Return the original text if decoding would replace a number with null.
+export function legacySceneData(value) {
+  try { return decode(value, false, finiteNumber) }
+  catch (err) {
+    if (err instanceof RangeError) return value
+    throw err
   }
 }
 
@@ -88,14 +107,28 @@ export function isRevisionJson(input) {
   }
 }
 
-export function revision(row, code) {
+function storedRevision(row, code, recover) {
   const attributes = { ...row }
+  const rawFields = []
   for (const name of ['data', 'events', 'info']) {
     if (typeof attributes[name] === 'string') {
       // MySQL returns its native JSON bytes. Some historical rows contain encoded JSON strings.
       const value = decoded(attributes[name], true, true)
-      attributes[name] = decoded(value, false, true)
+      if (recover && typeof value === 'string' && !isRevisionJson(value)) {
+        attributes[name] = value
+        rawFields.push(name)
+      } else attributes[name] = decoded(value, false, true)
     }
   }
-  return hash({ attributes, code: code ?? null })
+  // Distinguish a failed decode from a valid document containing the same
+  // literal text. Never change the fingerprint of a previously readable row.
+  return hash({ attributes, code: code ?? null, ...(rawFields.length && { rawFields }) })
+}
+
+export function revision(row, code) {
+  try { return storedRevision(row, code, false) }
+  catch (err) {
+    if (!(err instanceof RangeError)) throw err
+    return storedRevision(row, code, true)
+  }
 }

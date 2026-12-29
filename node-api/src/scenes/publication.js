@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { canonical, decoded, digest, revision, timestamp, validUuid } from './canonical.js'
+import { canonical, decoded, digest, legacySceneData, revision, timestamp, validUuid } from './canonical.js'
 import { assertEditable, metaIds } from './models.js'
 import { codeRow, codesById } from './codes.js'
 import { currentSnapshot, saveSnapshot, snapshotJson as json } from './snapshots.js'
@@ -43,7 +43,7 @@ function script(ctx, type, code) {
 
 async function capture(ctx, scene, code) {
   const { db } = ctx
-  const data = decoded(decoded(scene.data, true))
+  const data = legacySceneData(decoded(scene.data, true))
   const modules = data?.children?.modules
   if (!Array.isArray(modules) || !modules.length) ctx.error(400, 'The scene is empty. Add at least one entity before publishing.')
   const ids = metaIds(data)
