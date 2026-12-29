@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { now } from '../identity/common.js'
-import { fail, integer, invalid, string } from './contract.js'
+import { fail, invalid, string } from './contract.js'
+import { invitationQuota, invitationTtl } from './invitation-input.js'
 
 export async function invitations(ctx) {
   let cursor = '0'
@@ -25,10 +26,10 @@ export async function invitations(ctx) {
 
 export async function invite(ctx) {
   const { user, body } = ctx
-  const quota = Math.trunc(Number(string(body.quota) || (typeof body.quota === 'number' ? body.quota : 0)))
-  if (!Number.isSafeInteger(quota) || quota < 1) return invalid(ctx, '可注册人数必须为正整数')
-  const ttl = integer(body.expiresIn) > 0 ? integer(body.expiresIn) : 604800
+  const quota = invitationQuota(body.quota)
+  if (!quota) return invalid(ctx, '可注册人数必须为正整数')
   const createdAt = now()
+  const ttl = invitationTtl(body.expiresIn, createdAt)
   const data = { quota, remaining: quota, expiresAt: createdAt + ttl, creatorId: user.id,
     creatorName: user.nickname ?? user.username ?? '', note: string(body.note), createdAt }
   // Claim the random code and set its expiry atomically, so a collision cannot replace an active invitation.
