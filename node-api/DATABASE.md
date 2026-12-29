@@ -37,6 +37,15 @@ MySQL 的 DDL 会独立提交。写命令只创建新表，不覆盖已有同名
 
 每步验证通过才会在 `migration` 中记录以 `node:` 开头的版本与 SQL 校验和。已发布 SQL 保持不变。当前通用升级只接受新增表，在 `src/console/schema.js` 的 `upgrades` 末尾按递增序号登记单独 SQL 文件，并同步调整镜像白名单与测试。改列、数据回填和角色策略变更需要专项评审。
 
+## 昵称列专项检查和转换
+
+旧版主库的 `user.nickname` 使用 `utf8mb3`，无法保存部分汉字和表情。需要支持这些昵称的环境可单独升级这一列。服务启动、`db/init` 和 `db/upgrade` 均不执行此操作。新建库也要单独检查。
+
+1. 明确设置目标 `MYSQL_DB`。运行只读的 `node src/console/index.js db/nickname/plan`。返回 `current` 表示该列已支持 `utf8mb4`，原排序规则和索引不变。返回 `pending` 表示符合本次转换条件。
+2. 在副本上复核表结构、现有数据、备份恢复方案及耗时，完成专项评审。在维护窗口暂停写入和并行 DDL，确认有足够的重建空间。MySQL 可能重建表并持有锁，DDL 会独立提交。
+3. 仅在已核准的目标库运行 `node src/console/index.js db/nickname/up --confirm=xrugc_ci`，将示例名替换成实际库名。它只转换原始无索引的可空 `VARCHAR(255)` 昵称列，使用 `utf8mb4_unicode_ci`，保留账号、用户名、邮箱、唯一键和迁移记录。遇到非标准旧列定义或检查约束时停下单独核对。
+4. 运行只读的 `node src/console/index.js db/nickname/verify`，再复测用户资料写入和管理列表。重复执行升级不会重复改列。若验收失败，先保持停写并核对备份。直接改回三字节字符集可能丢失新昵称。
+
 ## 专项命令和本地复测
 
 ```sh

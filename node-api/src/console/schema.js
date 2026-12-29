@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { unsupportedRules } from '../identity/rbac.js'
 import routes from '../routes.json' with { type: 'json' }
 import { webMigration } from './webmcp.js'
+import { nicknameMigration } from './nickname.js'
 
 // Explicit ordering, no filesystem glob and no automatic discovery of scripts.
 // A node: record in migration is proof of installation, not an instruction
@@ -125,15 +126,18 @@ async function apply(ctx, item, previous) {
 
 export async function schemaCommand(ctx, command, args) {
   const target = ctx.env.MYSQL_DB || ctx.env.MYSQL_DATABASE
-  const write = ['db/init', 'db/upgrade'].includes(command)
+  const nickname = /^db\/nickname\/(plan|verify|up)$/.exec(command)?.[1]
+  const write = ['db/init', 'db/upgrade'].includes(command) || nickname === 'up'
   if (!target || !/^[a-zA-Z0-9_-]{1,64}$/.test(target) || /^(mysql|sys|information_schema|performance_schema)$/i.test(target)) {
     throw new Error('Set MYSQL_DB explicitly to a non-system database.')
   }
-  if (write ? args.length !== 1 || args[0] !== '--confirm=' + target : args.length || !['db/status', 'db/verify'].includes(command)) {
+  const read = ['db/status', 'db/verify'].includes(command) || nickname === 'plan' || nickname === 'verify'
+  if (write ? args.length !== 1 || args[0] !== '--confirm=' + target : args.length || !read) {
     throw new Error('Invalid database arguments. Writes require --confirm=<database>.')
   }
   const { db } = ctx
   if ((await db.one('SELECT DATABASE() AS name')).name !== target) throw new Error('Database selection mismatch.')
+  if (nickname) return nicknameMigration(db, nickname)
   const plan = await databasePlan()
   let info = await state(db, plan)
   if (command === 'db/status') return JSON.stringify(info)

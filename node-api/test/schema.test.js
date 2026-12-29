@@ -45,6 +45,12 @@ test('db commands fail closed without an explicit target and matching write conf
     [{ MYSQL_DB:'target' }, ['db/init']], [{ MYSQL_DB:'target' }, ['db/upgrade','--confirm=other']],
     [{ MYSQL_DB:'target' }, ['db/init','--confirm=target','--force']],
     [{ MYSQL_DB:'target' }, ['db/verify','--apply']],
+    [{ MYSQL_DB:'target' }, ['db/nickname/up']],
+    [{ MYSQL_DB:'target' }, ['db/nickname/up','--confirm=other']],
+    [{ MYSQL_DB:'target' }, ['db/nickname/up','--confirm=target','--force']],
+    [{ MYSQL_DB:'target' }, ['db/nickname/plan','--confirm=target']],
+    [{ MYSQL_DB:'target' }, ['db/nickname/verify','--apply']],
+    [{ MYSQL_DB:'target' }, ['db/nickname/down','--confirm=target']],
   ]) await assert.rejects(runConsole({ env }, args), /MYSQL_DB|arguments/)
 })
 
@@ -129,6 +135,27 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('root','01')")
     const ranked = await users({ db, query: { sort:'roles', order:'desc' } })
     assert.deepEqual(ranked.data.map(row => [row.id, row.roles]), [[2, ['admin']], [1, ['user']]])
+    await t.test('the optional nickname upgrade preserves existing values and versions', async () => {
+      const history = () => db.query("SELECT version,apply_time FROM migration WHERE version LIKE 'node:%' ORDER BY version")
+      const initial = await history()
+      await db.query("UPDATE user SET nickname='学员' WHERE id=1")
+      assert.equal(JSON.parse(await run('db/nickname/plan')).status, 'pending')
+      await assert.rejects(run('db/nickname/verify'), /utf8mb4/)
+      await db.query('ALTER TABLE user ADD INDEX name_lookup(nickname)')
+      await assert.rejects(run('db/nickname/up',confirm), /unsupported/i)
+      await db.query('ALTER TABLE user DROP INDEX name_lookup')
+      assert.equal(JSON.parse(await run('db/nickname/up',confirm)).changed, true)
+      assert.deepEqual(await db.query('SELECT nickname FROM user ORDER BY id'), [{ nickname:'学员' }, { nickname:null }])
+      assert.equal(JSON.parse(await run('db/nickname/verify')).status, 'current')
+      assert.equal(JSON.parse(await run('db/nickname/up',confirm)).changed, false)
+      assert.equal(JSON.parse(await run('db/verify')).verified, true)
+      assert.deepEqual(await history(), initial)
+      const nickname = '𠮷 🚲'
+      const saved = await update({ db, body:{ id:1, nickname } })
+      assert.equal(saved.data.nickname, nickname)
+      assert.equal((await users({ db, query:{ id:1 } })).data.nickname, nickname)
+      await db.query('UPDATE user SET nickname=NULL WHERE id=1')
+    })
     await db.query('ALTER TABLE user DROP INDEX username')
     await assert.rejects(run('db/verify'),/unique key user.username/)
     await db.query('ALTER TABLE user ADD UNIQUE INDEX username (username)')

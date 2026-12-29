@@ -12,6 +12,7 @@ import { taskMigration } from './task51.js'
 const mailActions = ['simple', 'verification-code', 'password-reset', 'email-verify']
 const commands = [
   'db/status | db/verify | db/init --confirm=<database> | db/upgrade --confirm=<database>',
+  'db/nickname/plan | db/nickname/verify | db/nickname/up --confirm=<database>',
   'web-mcp-publication-retention/plan [after=0] [limit=100]',
   'web-mcp-p1-migrate/plan|up [1]', 'web-mcp-p2-migrate/plan|up|verify [1]',
   'web-mcp-authoring-migrate/plan|up [1]', 'task51-migrate/plan|up [1]',
