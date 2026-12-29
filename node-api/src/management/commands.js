@@ -1,6 +1,5 @@
 import { accountSaveOptions, initializeAccount } from '../identity/account-initialization.js'
-import { deleteLockedAccount } from '../identity/account-deletion.js'
-import { contributorConflict } from '../identity/contributor-policy.js'
+import { deleteLockedAccount, deletionOptions } from '../identity/account-deletion.js'
 import { AccountConflict, findUsername, writeAccountRow } from '../identity/account-conflict.js'
 import { replaceAccountRoles } from '../identity/role-assignment.js'
 import { targetRoles } from '../identity/role-queries.js'
@@ -196,9 +195,10 @@ export async function remove(ctx) {
     if (!target) return missing(ctx)
     const { denial } = await targetAccess(ctx, db, target.id)
     if (denial) return denial
-    if (!await deleteLockedAccount(db, target.id)) return fail(ctx, 409, contributorConflict.code, contributorConflict.message)
+    const blocked = await deleteLockedAccount(db, target.id)
+    if (blocked) return fail(ctx, 409, blocked.code, blocked.message)
     return { code: 0, message: '删除成功' }
-  }, accountSaveOptions)
+  }, deletionOptions)
 }
 
 export async function changeRole(ctx) {

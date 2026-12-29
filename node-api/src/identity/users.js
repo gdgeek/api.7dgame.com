@@ -1,6 +1,5 @@
 import { accountSaveOptions, ensureUserInfo, ExistingAccountDataError, initializeAccount } from './account-initialization.js'
-import { deleteLockedAccount } from './account-deletion.js'
-import { contributorConflict } from './contributor-policy.js'
+import { deleteLockedAccount, deletionOptions } from './account-deletion.js'
 import { AccountConflict, findUsername, writeAccountRow } from './account-conflict.js'
 import { replaceAccountRoles } from './role-assignment.js'
 import { targetRoles } from './role-queries.js'
@@ -178,7 +177,8 @@ function mutate(action) {
       if (action === 'auth') return assign(ctx, db, id, roles)
       if (!ctx.user.roles.includes('root') && (roles.includes('admin') || (!deleting && roles.includes('manager')))) ctx.error(400, '权限不足')
       if (deleting) {
-        if (!await deleteLockedAccount(db, target.id)) ctx.error(409, contributorConflict.message)
+        const blocked = await deleteLockedAccount(db, target.id)
+        if (blocked) ctx.error(409, blocked.message)
         return { success: true }
       }
       if (!Object.hasOwn(ctx.body, 'nickname')) ctx.error(400, '缺乏 nickname 数据')
@@ -187,7 +187,7 @@ function mutate(action) {
       await db.query('UPDATE user SET nickname=? WHERE id=?', [nickname, id])
       await ensureUserInfo(db, id)
       return { success: true, data: { ...target, nickname, organizations: await organizations(db, id) } }
-    }, action === 'update' ? accountSaveOptions : undefined)
+    }, deleting ? deletionOptions : action === 'update' ? accountSaveOptions : undefined)
   })
 }
 

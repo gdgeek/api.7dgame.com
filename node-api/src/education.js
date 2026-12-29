@@ -3,6 +3,7 @@ import { containsPattern } from './sql-pattern.js'
 import { phpJson } from './format.js'
 import { principalColumn } from './database.js'
 import { decoded, pick } from './assets/models.js'
+import { fileLinkWrite, validFileLink } from './assets/file-link-write.js'
 import { groupPage } from './education/group-models.js'
 import { enrollmentWrite, isEnrollment, validateEnrollment } from './education/enrollment.js'
 import { schoolPage } from './education/school-models.js'
@@ -131,7 +132,8 @@ async function save(ctx,type,existing,body = ctx.body) {
     for (const [field,target] of Object.entries(references)) {
       const value = fields[field]
       if (empty(value) || errors.some(e=>e.field===field)) continue
-      if (!await child(db,target,value)) invalid(field,'是无效的。')
+      const found = target === 'file' ? await validFileLink(ctx, value) : await child(db,target,value)
+      if (!found) invalid(field,'是无效的。')
     }
   }
   if (errors.length) { ctx.status(422); return { errors } }
@@ -172,8 +174,9 @@ async function save(ctx,type,existing,body = ctx.body) {
 async function crud(ctx,type,action) {
   if (action === 'index') return list(ctx,type,action)
   if (action === 'view') return model(ctx,type,await find(ctx,type,ctx.params.id))
-  return ctx.db.transaction(async db => {
-    const tx = {...ctx,db}
+  const files = action !== 'delete' && models[type].fields.includes('image_id') ? [ctx.body.image_id] : []
+  return fileLinkWrite(ctx, files, async tx => {
+    const { db } = tx
     const row = action === 'create' ? null : await find(tx,type,ctx.params.id,true)
     if (type === 'group' && row && +row.user_id !== +ctx.user.id) ctx.error(403,'Only the group owner can modify this group.')
     if (action === 'delete') {
@@ -283,6 +286,12 @@ for (const [type, actions] of Object.entries({
 for (const action of ['teacher','remove-teacher','create-group','join']) {
   const path = action === 'join' ? 'edu-student' : 'edu-class'
   const options = action === 'join' || action === 'teacher' ? enrollmentWrite : undefined
-  routes['v1/' + path + '/' + action] = transaction(ctx => membership(ctx,action), options)
+  routes['v1/' + path + '/' + action] = action === 'create-group'
+    ? ctx => fileLinkWrite(ctx, [ctx.body.image_id], tx => membership(tx,action))
+    : transaction(ctx => membership(ctx,action), options)
 }
-for (const action of ['join','leave','get-verses','create-verse','delete-verse']) routes['v1/group/' + action] = transaction(ctx => group(ctx,action))
+for (const action of ['join','leave','get-verses','create-verse','delete-verse']) {
+  routes['v1/group/' + action] = action === 'create-verse'
+    ? ctx => fileLinkWrite(ctx, [ctx.body.image_id], tx => group(tx,action))
+    : transaction(ctx => group(ctx,action))
+}

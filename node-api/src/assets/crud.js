@@ -15,6 +15,8 @@ import { placementErrors } from '../scenes/dependencies.js'
 import { storagePath } from './storage.js'
 import { storageAddress } from './storage-address.js'
 import { fileRules, validateFields } from './validation.js'
+import { fileLinkWrite, currentFile } from './file-link-write.js'
+import { fileReferences } from './file-references.js'
 
 const models = {
   file: {
@@ -153,9 +155,13 @@ function label(table, field) {
   return field[0].toUpperCase() + field.slice(1).replace('_id', ' ID')
 }
 
+// Retain the model's validation order when selecting its file references.
+const fileFields = model => model.numbers.filter(key =>
+  fileReferences.some(ref => ref.table === model.table && ref.column === key))
+
 async function validate(ctx, model, row, values, previous) {
   const errors = new Map()
-  const { table, numbers, unique = [] } = model
+  const { table, unique = [] } = model
   const invalid = (key, suffix) => {
     if (!errors.has(key)) errors.set(key, label(table, key) + suffix)
   }
@@ -173,8 +179,7 @@ async function validate(ctx, model, row, values, previous) {
     const conflict = await ctx.db.one('SELECT id FROM ' + table + ' WHERE ' + key + '=? AND id<>? LIMIT 1', [row[key], row.id ?? 0])
     if (conflict) invalid(key, '的值"' + row[key] + '"已经被占用了。')
   }
-  const files = numbers.filter(key => key.endsWith('_id') && key !== 'resource_id' && row[key] != null &&
-    row[key] !== '' && !errors.has(key))
+  const files = fileFields(model).filter(key => row[key] != null && row[key] !== '' && !errors.has(key))
   if (files.length) {
     const records = await ctx.db.query('SELECT id,user_id,file.key FROM file WHERE id IN (?) FOR SHARE', [files.map(key => row[key])])
     for (const key of files) {
@@ -182,7 +187,8 @@ async function validate(ctx, model, row, values, previous) {
       if (table === 'resource' && +row[key] && (!match || +match.user_id !== +ctx.user.id || /^subtitles\//i.test(match.key))) {
         ctx.error(403, 'Resources may only use files owned by the current user')
       }
-      if (!match) invalid(key, '是无效的。')
+      const present = Object.hasOwn(values, key) ? currentFile(ctx, row[key], match) : !!match
+      if (!present) invalid(key, '是无效的。')
     }
   }
   if (table === 'phototype' && row.resource_id != null && !errors.has('resource_id') &&
@@ -324,8 +330,8 @@ for (const [domain, model] of Object.entries(models)) {
         if (domain === 'resource') await withSubtitleAvailability(ctx, [row])
         return model.render(ctx, row, ctx.query)
       }
-      return ctx.db.transaction(async db => {
-        const tx = { ...ctx, db }
+      const files = action === 'delete' ? [] : fileFields(model).map(key => ctx.body[key])
+      return fileLinkWrite(ctx, files, async tx => {
         const previous = action === 'create' ? null : await find(tx, model, true)
         return action === 'delete' ? remove(tx, model, previous) : save(tx, model, previous)
       })

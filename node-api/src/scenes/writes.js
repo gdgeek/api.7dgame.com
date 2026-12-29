@@ -4,6 +4,7 @@ import { created } from './bindings.js'
 import { positive } from './listing.js'
 import { checkStorage, publish } from './publication.js'
 import { placementErrors } from './dependencies.js'
+import { fileLinkWrite, validFileLink } from '../assets/file-link-write.js'
 
 const publicationFields = ['snapshotId', 'publicationVersionId', 'contentHash', 'schemaVersion', 'language']
 const copyPublication = source => Object.fromEntries(publicationFields.filter(k => source[k] != null).map(k => [k, source[k]]))
@@ -133,8 +134,9 @@ async function attributes(ctx, type, payload, row = {}) {
   }
   for (const key of ['author_id','image_id','updater_id']) {
     if (ids[key] == null) continue
-    const table = key === 'image_id' ? 'file' : 'user'
-    if (!await ctx.db.one('SELECT id FROM ' + table + ' WHERE id=?', [ids[key]])) errors[key] = [references[key] + '是无效的。']
+    const valid = key === 'image_id' ? await validFileLink(ctx, ids[key]) :
+      await ctx.db.one('SELECT id FROM user WHERE id=?', [ids[key]])
+    if (!valid) errors[key] = [references[key] + '是无效的。']
   }
   if ('image_id' in body) fields.image_id = ids.image_id ?? null
   if ('data' in body) {
@@ -163,8 +165,8 @@ export async function create(ctx, type) {
     if (previous) return replayCreate(ctx, type, previous, fingerprint)
   }
   try {
-    return await ctx.db.transaction(async db => {
-      const tx = { ...ctx, db }
+    return await fileLinkWrite(ctx, [ctx.body.image_id], async tx => {
+      const { db } = tx
       // Reserve the actor's key first. Other transactions cannot observe it until commit.
       if (op) await record(tx, op, fingerprint, { targetType: type, targetId: 0, action: 'create' })
       const { fields, errors } = await attributes(tx, type, body)
@@ -269,8 +271,8 @@ export async function write(ctx, type, action) {
   const fingerprint = operationId && hash([type, id, action, expected, body])
   const allowMetadata = type === 'verse' && action === 'save' && await ctx.can('root')
   try {
-    return await ctx.db.transaction(async db => {
-      const tx = { ...ctx, db }
+    const files = action === 'publish' || action === 'save_code' ? [] : [ctx.body.image_id]
+    return await fileLinkWrite(ctx, files, async tx => {
       // The owner lock precedes all consistent reads; the complete capture and its receipt share this transaction.
       const row = await select(tx, type, id, true)
       if (!row) ctx.error(404, 'Write target not found')

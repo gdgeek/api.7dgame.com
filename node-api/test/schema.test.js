@@ -284,6 +284,38 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       })
     }
 
+    await t.test('an account cannot take another owner’s files, covers or school down with it', async () => {
+      const rollback = new Error('discard shared file references')
+      await assert.rejects(db.transaction(async tx => {
+        await tx.query("INSERT INTO user(id,username) VALUES(36,'file_provider')")
+        await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES('36','user')")
+        await tx.query("INSERT INTO file(id,user_id,md5) VALUES(36,36,'shared'),(37,1,'local')")
+        await tx.query("INSERT INTO user_info(user_id,avatar_id,points) VALUES(1,36,27)")
+        await tx.query("INSERT INTO verse(id,author_id,updater_id,name,image_id) VALUES(36,1,1,'shared',36),(37,36,36,'mine',36)")
+        await tx.query("INSERT INTO resource(id,author_id,updater_id,name,type,file_id) VALUES(36,1,1,'shared','picture',36)")
+        await tx.query("INSERT INTO space(id,user_id,name,mesh_id,image_id) VALUES(36,1,'shared',36,36)")
+        await tx.query("INSERT INTO edu_school(id,name,principal,image_id,created_at,updated_at) VALUES(36,'shared',1,36,NOW(),NOW())")
+        const ctx = { db:tx, env:{}, user:{ id:2, roles:['admin'] }, body:{ id:36 }, params:{ id:'36' }, error }
+        const person = 'v1/person/delete'
+        for (const [table, column] of [['resource','file_id'], ['space','mesh_id'], ['verse','image_id'], ['edu_school','image_id']]) {
+          let status
+          const reply = await remove({ ...ctx, status:value => { status = value } })
+          assert.equal(status, 409)
+          assert.equal(reply.code, 4091)
+          assert.match(reply.message, /文件/)
+          await assert.rejects(userRoutes[person]({ ...ctx, route:person }), { status:409, message:reply.message })
+          assert.ok(await tx.one("SELECT 1 FROM auth_assignment WHERE user_id='36'"))
+          assert.deepEqual(await tx.one('SELECT avatar_id,points FROM user_info WHERE user_id=1'), { avatar_id:36, points:27 })
+          await tx.query('UPDATE ' + table + ' SET ' + column + '=37 WHERE id=36')
+        }
+        assert.equal((await remove({ ...ctx, status:assert.fail })).code, 0)
+        assert.equal(await tx.one('SELECT id FROM verse WHERE id=37'), null)
+        assert.deepEqual(await tx.one('SELECT image_id,mesh_id FROM space WHERE id=36'), { image_id:null, mesh_id:37 })
+        assert.deepEqual(await tx.one('SELECT avatar_id,points FROM user_info WHERE user_id=1'), { avatar_id:null, points:27 })
+        throw rollback
+      }), e => e === rollback)
+    })
+
     // A grant on the legacy text key '01' must not rank account 1 as root.
     await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('root','01')")
     const ranked = await users({ db, query: { sort:'roles', order:'desc' } })

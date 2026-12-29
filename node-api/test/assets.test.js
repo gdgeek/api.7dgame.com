@@ -85,6 +85,10 @@ test('space writes match the develop JSON scalar and remain readable after a ren
     one: async () => row,
     query: async (sql, [values]) => {
       if (sql.startsWith('SELECT id,user_id')) return [{ id: 42, user_id: 7 }]
+      if (sql === 'SELECT id FROM user WHERE id IN (?) ORDER BY id FOR SHARE') {
+        assert.deepEqual(values, [7])
+        return [{ id:7 }]
+      }
       assert.match(sql, /^(INSERT INTO|UPDATE) space SET /)
       row = { ...row, ...values, id: 1 }
       return { insertId: row.id }

@@ -1,11 +1,7 @@
 import { fileReferences } from '../assets/file-references.js'
+import { fileReferenceOwners } from '../identity/account-files.js'
 import { authoredTables } from '../identity/contributor-policy.js'
 import { referenceRules, requireReference } from './reference-rules.js'
-
-const owners = {
-  ...Object.fromEntries(authoredTables.map(name => [name, 'author_id'])),
-  user_info: 'user_id', group: 'user_id', space: 'user_id',
-}
 
 function effect(rule) {
   if (rule === 'CASCADE') return 'cascade'
@@ -41,7 +37,7 @@ export async function accountDeletionPlan(db, id) {
       bindings.push(field, action, ...values)
     }
     for (const { table, column } of fileReferences) {
-      const owner = owners[table]
+      const owner = fileReferenceOwners[table]
       add(table, column, 'file', '`' + table + '` c JOIN file f ON f.id=c.' + column,
         'f.user_id=?' + (owner ? ' AND c.' + owner + '<>?' : ''), owner ? [id, id] : [id])
     }
