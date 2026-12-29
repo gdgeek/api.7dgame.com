@@ -9,6 +9,7 @@ import { decoded as decodePhp } from '../scenes/canonical.js'
 import { requireManagement, subtitlesEnabled } from './access.js'
 import { compactData, decoded, file, phototype, pick, resource, space, withSubtitleAvailability } from './models.js'
 import { pageRelations } from './page-relations.js'
+import { removeUnusedResourceFiles } from './resource-file-cleanup.js'
 import { initialize } from './initialization.js'
 import { placementErrors } from '../scenes/dependencies.js'
 import { storagePath } from './storage.js'
@@ -299,12 +300,7 @@ async function remove(ctx, model, previous) {
   const { table } = model
   await ctx.db.query('DELETE FROM ' + table + ' WHERE id=?', [previous.id])
   if (table === 'meta') return model.render(ctx, previous, ctx.query)
-  if (table === 'resource') {
-    for (const fileId of new Set([previous.file_id, previous.image_id].filter(Boolean))) {
-      await ctx.db.query('DELETE FROM file WHERE id=? AND user_id=? AND NOT EXISTS (SELECT 1 FROM resource WHERE file_id=? OR image_id=?)',
-        [fileId, ctx.user.id, fileId, fileId])
-    }
-  }
+  if (table === 'resource') await removeUnusedResourceFiles(ctx.db, ctx.user.id, [previous])
   ctx.status(204)
   return null
 }

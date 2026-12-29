@@ -10,6 +10,7 @@ import {
 import { campusPage, campusPreview } from './campus-read.js'
 import { assignResource, campusUpload } from './campus-upload.js'
 import { importScene, parseZip, validatePackage } from './packages.js'
+import { removeUnusedResourceFiles } from './resource-file-cleanup.js'
 
 export { manageable } from './campus-policy.js'
 
@@ -60,11 +61,7 @@ async function clear(db, id) {
     }
     const result = await db.query('DELETE FROM ' + table + ' WHERE author_id=? AND id IN (?)', [id, ids])
     cleared[table + '_count'] = result.affectedRows
-    if (table !== 'resource') continue
-    for (const fileId of new Set(records.flatMap(row => [row.file_id, row.image_id]).filter(Boolean))) {
-      await db.query('DELETE FROM file WHERE id=? AND user_id=? AND NOT EXISTS (SELECT 1 FROM resource WHERE file_id=? OR image_id=?)',
-        [fileId, id, fileId, fileId])
-    }
+    if (table === 'resource') await removeUnusedResourceFiles(db, id, records)
   }
   return { cleared }
 }

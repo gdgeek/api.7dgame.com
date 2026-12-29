@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { connect } from '../src/database.js'
 import { can } from '../src/identity/rbac.js'
 import { campusRoutes } from '../src/assets/campus.js'
+import { crudRoutes } from '../src/assets/crud.js'
 import { lifecycleRoutes } from '../src/identity/lifecycle.js'
 import { userRoutes } from '../src/identity/users.js'
 import { routes as educationRoutes } from '../src/education.js'
@@ -131,6 +132,62 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     assert.equal(JSON.parse(await run('db/status')).status,'pending')
     assert.equal(JSON.parse(await run('db/upgrade',confirm)).installed,1)
     assert.equal((await db.one('SELECT COUNT(*) n FROM user')).n,2)
+    await t.test('removing resources preserves all live file references, including profiles and other owners', async () => {
+      const rollback = new Error('discard file fixtures')
+      await assert.rejects(db.transaction(async tx => {
+        const keys = await tx.query("SELECT TABLE_NAME AS t,COLUMN_NAME AS c FROM information_schema.KEY_COLUMN_USAGE " +
+          "WHERE TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_NAME='file'")
+        const refs = keys.map(({ t, c }) => t + '.' + c).sort()
+        assert.deepEqual(refs, [
+          'edu_class.image_id','edu_school.image_id','group.image_id','meta.image_id','phototype.image_id',
+          'resource.file_id','resource.image_id','space.file_id','space.image_id','space.mesh_id','user_info.avatar_id','verse.image_id'
+        ])
+        for (let id = 1; id <= 14; id++) await tx.query("INSERT INTO file(id,user_id,md5) VALUES(?,1,'fixture')", [id])
+        await tx.query("INSERT INTO user_info(user_id,avatar_id,gold,points) VALUES(2,11,7,99)")
+        await tx.query("INSERT INTO resource(id,name,type,author_id,file_id,image_id) VALUES(1,'first','picture',1,11,13)")
+        let status
+        await crudRoutes['v1/resource/delete']({ db:tx, params:{ id:1 }, user:{ id:1 }, status:n => { status = n }, error })
+        assert.equal(status,204)
+        assert.deepEqual(await tx.one('SELECT avatar_id,gold,points FROM user_info WHERE user_id=2'), { avatar_id:11, gold:7, points:99 })
+        assert.equal(await tx.one('SELECT id FROM file WHERE id=13'),null)
+
+        await tx.query("INSERT INTO edu_class(image_id,created_at,updated_at) VALUES(1,NOW(),NOW())")
+        await tx.query("INSERT INTO edu_school(image_id,created_at,updated_at) VALUES(2,NOW(),NOW())")
+        await tx.query("INSERT INTO `group`(user_id,image_id,created_at,updated_at) VALUES(2,3,NOW(),NOW())")
+        await tx.query("INSERT INTO meta(author_id,image_id) VALUES(2,4)")
+        await tx.query("INSERT INTO phototype(author_id,image_id,title,created_at) VALUES(2,5,'P',NOW())")
+        await tx.query("INSERT INTO resource(name,type,author_id,file_id,image_id) VALUES('other','picture',2,6,7)")
+        await tx.query("INSERT INTO space(name,user_id,file_id,image_id,mesh_id) VALUES('S',2,8,9,10)")
+        await tx.query("INSERT INTO verse(name,author_id,image_id) VALUES('V',2,12)")
+        for (let id = 1; id <= 12; id++) {
+          await tx.query("INSERT INTO resource(name,type,author_id,file_id,image_id) VALUES('own','picture',1,?,14)", [id])
+        }
+        await tx.query("INSERT INTO organization(id,title,name,created_at,updated_at) VALUES(1,'test','test',1,1)")
+        await tx.query("INSERT INTO user_organization(user_id,organization_id) VALUES(1,1),(2,1)")
+        const cleared = await campusRoutes['v1/plugin-campus/clear-content']({
+          db:tx, user:{ id:2, roles:['admin'] }, body:{ organization_id:1, user_ids:[1], confirm:true }, status:assert.fail
+        })
+        assert.equal(cleared.data.results[0].cleared.resource_count,12)
+        assert.deepEqual((await tx.query('SELECT id FROM file ORDER BY id')).map(r => r.id), Array.from({ length:12 }, (_,i) => i+1))
+        assert.deepEqual(await tx.one('SELECT file_id,image_id,mesh_id FROM space WHERE user_id=2'), { file_id:8, image_id:9, mesh_id:10 })
+        throw rollback
+      }), e => e === rollback)
+    })
+
+    await t.test('cleanup sees an avatar committed after the initial transaction snapshot', async () => {
+      await db.query("INSERT INTO file(id,user_id,md5) VALUES (90,1,'concurrent')")
+      await db.query("INSERT INTO resource(id,author_id,name,type,file_id) VALUES (90,1,'own','picture',90)")
+      await db.transaction(async tx => {
+        assert.equal(await tx.one('SELECT id FROM user_info WHERE avatar_id=90'),null)
+        await db.query('INSERT INTO user_info(user_id,avatar_id,points) VALUES (2,90,125)')
+        await crudRoutes['v1/resource/delete']({ db:tx, params:{ id:90 }, user:{ id:1 }, status:n => assert.equal(n,204), error })
+      }, { isolation:'REPEATABLE READ' })
+      assert.equal(await db.one('SELECT id FROM resource WHERE id=90'),null)
+      assert.deepEqual(await db.one('SELECT points FROM user_info WHERE avatar_id=90'), { points:125 })
+      await db.query('DELETE FROM user_info WHERE avatar_id=90')
+      await db.query('DELETE FROM file WHERE id=90')
+    })
+
     // A grant on the legacy text key '01' must not rank account 1 as root.
     await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('root','01')")
     const ranked = await users({ db, query: { sort:'roles', order:'desc' } })
