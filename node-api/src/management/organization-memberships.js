@@ -2,6 +2,12 @@
 // batches. Keep each statement bounded without limiting the membership set.
 const batchSize = 200
 
+export async function organizationsExist(db, ids, { lock = false } = {}) {
+  if (!ids.length) return true
+  const count = 'SELECT COUNT(*) AS n FROM organization WHERE id IN (?)' + (lock ? ' LOCK IN SHARE MODE' : '')
+  return Number((await db.one(count, [ids])).n) === ids.length
+}
+
 export async function addMemberships(db, userId, ids) {
   for (let start = 0; start < ids.length; start += batchSize) {
     const batch = ids.slice(start, start + batchSize)

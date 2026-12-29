@@ -201,6 +201,68 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         { email:'original@example.invalid', email_verified_at:123 })
     })
 
+    await t.test('creating a managed account confirms the organization and response before commit', async () => {
+      const password = 'LocalOnly!-' + randomBytes(12).toString('hex') + '7'
+      const group = await db.query("INSERT INTO organization (name,title,created_at,updated_at) VALUES ('late_group','Late group',1,1)")
+      const id = group.insertId
+      const statuses = []
+      const createWith = (username, adapter) => create({
+        db:adapter, body:{ username, password, organization_ids:[id] }, status:code => statuses.push(code),
+      })
+      let failedReads = 0
+      function failRead(connection) {
+        return {
+          ...connection,
+          async query(sql, args) {
+            if (sql.includes('JOIN user_organization')) {
+              failedReads++
+              throw new Error('Managed profile unavailable')
+            }
+            return connection.query(sql, args)
+          },
+        }
+      }
+      const unavailable = {
+        ...failRead(db),
+        transaction:(work, options) => db.transaction(tx => work(failRead(tx)), options),
+      }
+      assert.deepEqual(await createWith('unavailable_profile', unavailable), { code:5000, message:'创建用户失败' })
+      assert.equal(failedReads, 1)
+      assert.equal(await db.one("SELECT id FROM user WHERE username='unavailable_profile'"), null)
+      const disappearing = {
+        ...db,
+        async transaction(work, options) {
+          await db.query('DELETE FROM organization WHERE id=?', [id])
+          return db.transaction(work, options)
+        },
+      }
+      assert.deepEqual(await createWith('missing_group', disappearing), { code:4220, message:'存在无效的 organization_ids' })
+      assert.equal(await db.one("SELECT id FROM user WHERE username='missing_group'"), null)
+      assert.deepEqual(statuses, [500, 422])
+    })
+
+    await t.test('batch creation keeps committed rows when the selected group disappears', async () => {
+      const { insertId:id } = await db.query("INSERT INTO organization (name,title,created_at,updated_at) VALUES ('batch_org','Batch',1,1)")
+      const password = 'LocalOnly!-' + randomBytes(12).toString('hex') + '7'
+      const entries = ['before_removal','after_removal'].map(username => ({ username, password, role:'user' }))
+      let transactions = 0
+      const result = await batch({
+        db:{
+          ...db,
+          async transaction(work, options) {
+            if (++transactions === 2) await db.query('DELETE FROM organization WHERE id=?', [id])
+            return db.transaction(work, options)
+          },
+        },
+        user:{ roles:['root'] }, status:assert.fail, body:{ users:entries, organization_ids:[id] },
+      })
+      assert.deepEqual(result.data.results.map(row => row.success), [true, false])
+      assert.equal(result.data.results[1].error, '创建用户失败')
+      assert.deepEqual(await db.query('SELECT username FROM user WHERE username IN (?)', [entries.map(row => row.username)]),
+        [{ username:'before_removal' }])
+      assert.deepEqual(await db.query('SELECT * FROM user_organization WHERE organization_id=?', [id]), [])
+    })
+
     await t.test('incomplete role configuration rolls back the failed account only', async () => {
       const role = 'manager'
       await db.query("INSERT INTO user (id,username) VALUES (3,'operator')")

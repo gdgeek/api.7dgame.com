@@ -4,7 +4,7 @@ import { replaceAccountRoles } from '../identity/role-assignment.js'
 import { hashPassword, isId, now, passwordErrors, randomKey, roleNames } from '../identity/common.js'
 import { revokeUserSessions } from '../identity/auth.js'
 import { fail, integer, invalid, missing, string } from './contract.js'
-import { addMemberships, replaceMemberships } from './organization-memberships.js'
+import { addMemberships, organizationsExist, replaceMemberships } from './organization-memberships.js'
 import { managed } from './queries.js'
 
 const levels = new Map([['root', 4], ['admin', 3], ['manager', 2], ['user', 1]])
@@ -12,6 +12,9 @@ const level = roles => Math.max(0, ...roles.map(r => levels.get(r) ?? 0))
 const optional = value => string(value).trim() || null
 const conflict = (ctx, field) => fail(ctx, 409, 4002, field === 'username' ? '用户名已存在' : '用户名或邮箱已存在')
 const weak = (ctx, errors) => fail(ctx, 400, 4003, '密码不符合要求', { errors })
+const missingOrganization = ctx => fail(ctx, 422, 4220, '存在无效的 organization_ids')
+
+class OrganizationRemoved extends Error {}
 
 async function organizationIds(ctx, { updating = false, tx } = {}) {
   const raw = ctx.body.organization_ids
@@ -21,14 +24,14 @@ async function organizationIds(ctx, { updating = false, tx } = {}) {
     return fail(ctx, 422, 4220, 'organization_ids 仅允许正整数')
   }
   const ids = [...new Set(raw.map(Number))].sort((a, b) => a - b)
-  const count = 'SELECT COUNT(*) AS n FROM organization WHERE id IN (?)' + (tx ? ' LOCK IN SHARE MODE' : '')
-  if (ids.length && Number((await (tx ?? ctx.db).one(count, [ids])).n) !== ids.length) {
-    return fail(ctx, 422, 4220, '存在无效的 organization_ids')
-  }
+  if (!await organizationsExist(tx ?? ctx.db, ids, { lock:!!tx })) return missingOrganization(ctx)
   return ids
 }
 
 async function insertUser(db, fields, role, ids = []) {
+  // Preflight precedes hashing. Each independent transaction must confirm
+  // its own selection before creating any account data.
+  if (!await organizationsExist(db, ids, { lock:true })) throw new OrganizationRemoved()
   const { insertId: id } = await writeAccountRow(db, fields, 'INSERT INTO user SET ?', [fields])
   await initializeAccount(db, id, role)
   await addMemberships(db, id, ids)
@@ -51,9 +54,12 @@ export async function create(ctx) {
   if (await findUsername(db, body.username)) return conflict(ctx, 'username')
   try {
     const fields = await userFields(body)
-    const row = await newAccountTransaction(db, tx => insertUser(tx, fields, 'user', ids))
-    return { code: 0, data: await managed(db, row, ['user']) }
+    return await newAccountTransaction(db, async tx => {
+      const row = await insertUser(tx, fields, 'user', ids)
+      return { code: 0, data: await managed(tx, row, ['user']) }
+    })
   } catch (error) {
+    if (error instanceof OrganizationRemoved) return missingOrganization(ctx)
     if (error instanceof AccountConflict) return conflict(ctx, error.field)
     return fail(ctx, 500, 5000, '创建用户失败')
   }
