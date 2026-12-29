@@ -59,6 +59,11 @@ test('db commands fail closed without an explicit target and matching write conf
     [{ MYSQL_DB:'target' }, ['db/file-references/plan','--confirm=target']],
     [{ MYSQL_DB:'target' }, ['db/file-references/verify','--apply']],
     [{ MYSQL_DB:'target' }, ['db/file-references/down','--confirm=target']],
+    ...['', '0', '-5', '1.1', '2e3', '08', '2147483648', '123 OR 1'].map(id =>
+      [{ MYSQL_DB:'target' }, ['db/account-deletion/plan','--id=' + id]]),
+    [{ MYSQL_DB:'target' }, ['db/account-deletion/plan']],
+    [{ MYSQL_DB:'target' }, ['db/account-deletion/plan','--id=2','--confirm=target']],
+    [{ MYSQL_DB:'target' }, ['db/account-deletion/up','--confirm=target']],
   ]) await assert.rejects(runConsole({ env }, args), /MYSQL_DB|arguments/)
 })
 
@@ -254,6 +259,34 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('root','01')")
     const ranked = await users({ db, query: { sort:'roles', order:'desc' } })
     assert.deepEqual(ranked.data.map(row => [row.id, row.roles]), [[2, ['admin']], [1, ['user']]])
+    await t.test('account deletion planning reports other owners and school relationships without writing', async () => {
+      const rollback = new Error('discard dependency plan')
+      await assert.rejects(db.transaction(async tx => {
+        await tx.query("INSERT INTO user(id,username) VALUES(30,'never_in_report')")
+        await tx.query("INSERT INTO file(id,user_id,md5) VALUES(30,30,'never_in_report')")
+        await tx.query("INSERT INTO verse(id,author_id,image_id,updater_id,name) VALUES(30,1,30,30,'never_in_report'),(31,30,30,30,'mine')")
+        await tx.query('INSERT INTO user_info(user_id,avatar_id,gold) VALUES(1,30,91),(30,30,44)')
+        await tx.query('INSERT INTO edu_school(principal,created_at,updated_at) VALUES(30,NOW(),NOW())')
+        const runPlan = id => runConsole({ db:tx, env }, ['db/account-deletion/plan', '--id=' + id])
+        await assert.rejects(runPlan(99999), /not found/)
+        const raw = await runPlan(30)
+        assert.doesNotMatch(raw, /never_in_report/)
+        const result = JSON.parse(raw)
+        assert.equal(result.dryRun, true)
+        assert.equal(result.ownedFiles, 1)
+        assert.equal(result.fileOwnerRule, 'CASCADE')
+        assert.deepEqual(result.references, [
+          { field:'edu_school.principal', count:1, effect:'cascade' },
+          { field:'user_info.avatar_id', count:1, effect:'clear-avatar' },
+          { field:'verse.image_id', count:1, effect:'cascade' },
+          { field:'verse.updater_id', count:1, effect:'cascade' },
+        ])
+        assert.equal(await runPlan(30), raw)
+        assert.equal((await tx.one('SELECT gold FROM user_info WHERE avatar_id=30 AND user_id=1')).gold, 91)
+        throw rollback
+      }), error => error === rollback)
+    })
+
     await t.test('optional file protection keeps previews, owners and required file keys separate', async () => {
       const plan = () => run('db/file-references/plan').then(JSON.parse)
       const upgrade = () => run('db/file-references/up', confirm).then(JSON.parse)
@@ -287,6 +320,12 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       assert.deepEqual((await upgrade()).changed, pending.slice(1))
       assert.deepEqual((await upgrade()).changed, [])
       assert.equal(JSON.parse(await run('db/file-references/verify')).status, 'current')
+      const report = JSON.parse(await run('db/account-deletion/plan', '--id=32'))
+      assert.deepEqual(report.references, [
+        { field:'resource.image_id', count:1, effect:'set-null' },
+        { field:'user_info.avatar_id', count:1, effect:'clear-avatar' },
+        { field:'verse.image_id', count:1, effect:'set-null' },
+      ])
       assert.deepEqual(await history(), versions)
       assert.equal(JSON.parse(await run('db/verify')).verified, true)
       assert.equal((await db.one('SELECT image_id FROM verse WHERE id=33')).image_id, 33)

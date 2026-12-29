@@ -6,6 +6,7 @@ import routes from '../routes.json' with { type: 'json' }
 import { webMigration } from './webmcp.js'
 import { nicknameMigration } from './nickname.js'
 import { fileReferenceMigration } from './file-references.js'
+import { accountDeletionPlan } from './account-deletion.js'
 
 // Explicit ordering, no filesystem glob and no automatic discovery of scripts.
 // A node: record in migration is proof of installation, not an instruction
@@ -134,11 +135,15 @@ export async function schemaCommand(ctx, command, args) {
     throw new Error('Set MYSQL_DB explicitly to a non-system database.')
   }
   const read = ['db/status', 'db/verify'].includes(command) || mode === 'plan' || mode === 'verify'
-  if (write ? args.length !== 1 || args[0] !== '--confirm=' + target : args.length || !read) {
+  const account = command === 'db/account-deletion/plan'
+  const id = account && args.length === 1 ? /^--id=([1-9]\d{0,9})$/.exec(args[0])?.[1] : undefined
+  if (account && (!id || +id > 2147483647)) throw new Error('Invalid account plan arguments. Use --id=<account>.')
+  if (write ? args.length !== 1 || args[0] !== '--confirm=' + target : !account && (args.length || !read)) {
     throw new Error('Invalid database arguments. Writes require --confirm=<database>.')
   }
   const { db } = ctx
   if ((await db.one('SELECT DATABASE() AS name')).name !== target) throw new Error('Database selection mismatch.')
+  if (account) return accountDeletionPlan(db, +id)
   if (special?.[1] === 'nickname') return nicknameMigration(db, mode)
   if (special?.[1] === 'file-references') return fileReferenceMigration(db, mode)
   const plan = await databasePlan()
