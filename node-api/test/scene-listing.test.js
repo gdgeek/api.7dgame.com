@@ -55,3 +55,52 @@ test('scene pages fetch only requested tag relations and preserve link multiplic
     })
   }
 })
+
+test('nested field selectors use the same owner, group, public and organization flags as plain fields', async () => {
+  const rows = [7, 8, 9, 10, 11].map((author_id, i) => ({ id:i + 1, author_id }))
+  const expected = [
+    { id:1, editable:true, viewable:true },
+    { id:2, editable:true, viewable:true },
+    { id:3, editable:false, viewable:true },
+    { id:4, editable:false, viewable:true },
+    { id:5, editable:false, viewable:false },
+  ]
+  for (const fields of ['id,editable,viewable', 'id,editable.flag,viewable.x', 'id,viewable.x', 'id,editable.x', 'id']) {
+    const calls = []
+    const db = {
+      async query(sql) {
+        calls.push(sql)
+        if (sql.includes('FROM group_verse')) return [{ verse_id:2 }]
+        if (sql.includes('FROM verse WHERE')) return [{ id:3 }]
+        if (sql.includes('FROM user_organization')) return [{ user_id:10 }]
+        assert.fail('Unexpected query ' + sql)
+      },
+    }
+    const ctx = { db, user:{ id:7, roles:['manager'] }, query:{ fields } }
+    const result = await serializePage(ctx, 'verse', rows)
+    const edit = fields.includes('editable'), view = fields.includes('viewable')
+    assert.deepEqual(result, expected.map(({ id, editable, viewable }) => ({
+      id, ...(edit && { editable }), ...(view && { viewable }),
+    })), fields)
+    assert.equal(calls.length, view ? 3 : edit ? 1 : 0)
+  }
+})
+
+test('nested revision and wildcard selectors still read scripts only once per page', async () => {
+  const rows = Array.from({ length:100 }, (_, i) => ({ id:i + 1, author_id:7 }))
+  for (const fields of ['id,serverRevision', 'id,serverRevision.value', '*.path']) {
+    let queries = 0
+    const db = {
+      async query(sql, values) {
+        queries++
+        assert.match(sql, /FROM verse_code WHERE verse_id IN/)
+        assert.deepEqual(values, [rows.map(row => row.id)])
+        return []
+      },
+      async one() { assert.fail('A projected revision should use the page cache') },
+    }
+    const result = await serializePage({ db, user:{ id:7 }, query:{ fields } }, 'verse', rows)
+    assert.ok(result.every(row => row.serverRevision))
+    assert.equal(queries, 1)
+  }
+})

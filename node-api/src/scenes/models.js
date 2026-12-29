@@ -69,10 +69,20 @@ function split(value) {
   return typeof value === 'string' ? value.split(',').map(v => v.trim()).filter(Boolean) : []
 }
 
+function topLevel(value) {
+  return split(value).map(path => path.split('.', 1)[0])
+}
+
+// A nested path selects its parent both in the query plan and in the response.
+function selectedFields(query) {
+  const fields = topLevel(query?.fields)
+  return !fields.length || fields.includes('*') ? null : new Set(fields)
+}
+
 export function filterFields(object, query) {
-  const fields = split(query?.fields).map(k => k.split('.')[0])
-  if (!fields.length || fields.includes('*')) return object
-  return Object.fromEntries(Object.entries(object).filter(([k]) => fields.includes(k)))
+  const fields = selectedFields(query)
+  if (!fields) return object
+  return Object.fromEntries(Object.entries(object).filter(([key]) => fields.has(key)))
 }
 
 function nested(query, name) {
@@ -88,9 +98,9 @@ export async function serializePage(ctx, type, rows) {
   const { db, query } = ctx
   const ids = rows.map(row => row.id)
   const authorIds = [...new Set(rows.map(row => row.author_id))]
-  const fields = split(query.fields)
-  const extra = split(query.expand).map(k => k.split('.')[0])
-  const includes = key => !fields.length || fields.includes('*') || fields.includes(key)
+  const fields = selectedFields(query)
+  const extra = topLevel(query.expand)
+  const includes = key => !fields || fields.has(key)
   if (includes('serverRevision') || extra.some(k => ['verseCode','metaCode','lua','js','code','blockly'].includes(k))) {
     const codeRows = await db.query(`SELECT * FROM ${type}_code WHERE ${type}_id IN (?)`, [ids])
     const old = codeRows.filter(c => c.lua == null && c.js == null && c.code_id)
@@ -116,7 +126,7 @@ export async function serializePage(ctx, type, rows) {
     }
   }
   if (type === 'meta') {
-    if (filterFields({ resources: true }, query).resources) {
+    if (includes('resources')) {
       cache.resources = await metaResources(ctx, ids, nested(query, 'resources'))
     }
     if (extra.includes('verseMetas')) cache.verseMetas = await verseMetaLinks(db, ids)
@@ -146,7 +156,7 @@ export async function serialize(ctx, type, row, query = ctx.query, cache = {}) {
   const { db } = ctx
   const { id, uuid, image_id, author_id, created_at, updated_at } = row
   const verse = type === 'verse'
-  const extra = split(query.expand).map(k => k.split('.')[0])
+  const extra = topLevel(query.expand)
   const info = decoded(row.info, true)
   const data = decoded(row.data, true)
   const values = verse
