@@ -16,6 +16,7 @@ test('resource cleanup locks each distinct candidate in order and only removes o
       }
       assert.match(sql, /^DELETE FROM file WHERE user_id=\? AND id IN \(\?\) AND NOT EXISTS/)
       removed.push(candidates)
+      return { affectedRows: candidates.length }
     },
   }
   await removeUnusedResourceFiles(db, 42, resources)

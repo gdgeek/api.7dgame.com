@@ -25,6 +25,36 @@ async function scratch(t) {
   return dir
 }
 
+test('direct deletion checks file access before reporting a live reference', async () => {
+  const row = { id: 19, user_id: 8, key: 'poster.jpg' }
+  let deletes = 0, status
+  const db = {
+    transaction: work => work(db),
+    one: async sql => {
+      assert.match(sql, /FROM file WHERE id=\? FOR UPDATE$/)
+      return row
+    },
+    query: async (sql, args) => {
+      assert.match(sql, /^DELETE FROM file WHERE user_id=\? AND id IN \(\?\) AND NOT EXISTS/)
+      assert.deepEqual(args, [7, [19]])
+      deletes++
+      return { affectedRows: 0 }
+    }
+  }
+  const ctx = context({ db, params: { id: '19' }, status: n => { status = n },
+    env: { DEPLOYMENT_MODE: 'local', LEGACY_RATE_LIMIT_STORAGE: 'yii-request' } })
+  const remove = routes['v1/file/delete']
+  await assert.rejects(remove(ctx), { status: 403 })
+  row.user_id = 7
+  row.key = 'subtitles/7/test.json'
+  await assert.rejects(remove(ctx), { status: 403 })
+  assert.equal(deletes, 0)
+  row.key = 'poster.jpg'
+  await assert.rejects(remove(ctx), { status: 409, message: '文件仍在使用，请先解除关联。' })
+  assert.equal(deletes, 1)
+  assert.equal(status, undefined)
+})
+
 test('file and resource fields preserve Yii visibility and nested selection', async () => {
   const original = { id: 2, user_id: 11, url: 'http://[ip]/file', created_at: 'now', key: 'test' }
   const ctx = context({ req: { headers: { host: '127.0.0.1:8081' } }, db: { one: async () => original } })

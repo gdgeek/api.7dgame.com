@@ -9,7 +9,7 @@ import { decoded as decodePhp } from '../scenes/canonical.js'
 import { requireManagement, subtitlesEnabled } from './access.js'
 import { compactData, decoded, file, phototype, pick, resource, space, withSubtitleAvailability } from './models.js'
 import { pageRelations } from './page-relations.js'
-import { removeUnusedResourceFiles } from './resource-file-cleanup.js'
+import { deleteUnusedLockedFiles, removeUnusedResourceFiles } from './resource-file-cleanup.js'
 import { initialize } from './initialization.js'
 import { placementErrors } from '../scenes/dependencies.js'
 import { storagePath } from './storage.js'
@@ -298,7 +298,12 @@ async function save(ctx, model, previous) {
 
 async function remove(ctx, model, previous) {
   const { table } = model
-  await ctx.db.query('DELETE FROM ' + table + ' WHERE id=?', [previous.id])
+  if (table === 'file') {
+    const removed = await deleteUnusedLockedFiles(ctx.db, ctx.user.id, [previous.id])
+    if (!removed) ctx.error(409, '文件仍在使用，请先解除关联。')
+  } else {
+    await ctx.db.query('DELETE FROM ' + table + ' WHERE id=?', [previous.id])
+  }
   if (table === 'meta') return model.render(ctx, previous, ctx.query)
   if (table === 'resource') await removeUnusedResourceFiles(ctx.db, ctx.user.id, [previous])
   ctx.status(204)

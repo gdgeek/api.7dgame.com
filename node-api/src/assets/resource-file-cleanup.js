@@ -10,6 +10,13 @@ const references = [
 const unused = references.map(([table, column]) =>
   'NOT EXISTS (SELECT 1 FROM `' + table + '` WHERE `' + column + '`=file.id FOR SHARE)').join(' AND ')
 
+// Both callers hold the parent rows FOR UPDATE in this transaction. Returning
+// a count lets an explicit delete distinguish a conflict from a successful delete.
+export async function deleteUnusedLockedFiles(db, owner, ids) {
+  const result = await db.query('DELETE FROM file WHERE user_id=? AND id IN (?) AND ' + unused, [owner, ids])
+  return result.affectedRows
+}
+
 // Run after deleting the resources, in the same transaction. Lock the
 // parent files first so new FK links wait. Locking reads see references
 // committed since the transaction's first consistent read.
@@ -20,6 +27,6 @@ export async function removeUnusedResourceFiles(db, owner, resources) {
     const owned = await db.query('SELECT id FROM file WHERE user_id=? AND id IN (?) ORDER BY id FOR UPDATE',
       [owner, ids.slice(start, start + batchSize)])
     if (!owned.length) continue
-    await db.query('DELETE FROM file WHERE user_id=? AND id IN (?) AND ' + unused, [owner, owned.map(row => row.id)])
+    await deleteUnusedLockedFiles(db, owner, owned.map(row => row.id))
   }
 }

@@ -132,7 +132,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     assert.equal(JSON.parse(await run('db/status')).status,'pending')
     assert.equal(JSON.parse(await run('db/upgrade',confirm)).installed,1)
     assert.equal((await db.one('SELECT COUNT(*) n FROM user')).n,2)
-    await t.test('removing resources preserves all live file references, including profiles and other owners', async () => {
+    await t.test('cleanup and direct deletion preserve all live file references, including profiles and other owners', async () => {
       const rollback = new Error('discard file fixtures')
       await assert.rejects(db.transaction(async tx => {
         const keys = await tx.query("SELECT TABLE_NAME AS t,COLUMN_NAME AS c FROM information_schema.KEY_COLUMN_USAGE " +
@@ -169,7 +169,19 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         })
         assert.equal(cleared.data.results[0].cleared.resource_count,12)
         assert.deepEqual((await tx.query('SELECT id FROM file ORDER BY id')).map(r => r.id), Array.from({ length:12 }, (_,i) => i+1))
+        const deleteFile = (id, user = 1) => crudRoutes['v1/file/delete']({
+          db:tx, params:{ id }, user:{ id:user }, error, header:() => {},
+          env:{ DEPLOYMENT_MODE:'local', LEGACY_RATE_LIMIT_STORAGE:'yii-request' },
+          status:n => assert.equal(n,204)
+        })
+        await assert.rejects(deleteFile(11,2), { status:403 })
+        for (let id = 1; id <= 12; id++) await assert.rejects(deleteFile(id), { status:409 })
+        assert.equal((await tx.one('SELECT COUNT(*) n FROM file')).n,12)
+        assert.deepEqual(await tx.one('SELECT avatar_id,gold,points FROM user_info WHERE user_id=2'), { avatar_id:11, gold:7, points:99 })
         assert.deepEqual(await tx.one('SELECT file_id,image_id,mesh_id FROM space WHERE user_id=2'), { file_id:8, image_id:9, mesh_id:10 })
+        await tx.query('UPDATE user_info SET avatar_id=NULL WHERE user_id=2')
+        assert.equal(await deleteFile(11),null)
+        await assert.rejects(deleteFile(11), { status:404 })
         throw rollback
       }), e => e === rollback)
     })
