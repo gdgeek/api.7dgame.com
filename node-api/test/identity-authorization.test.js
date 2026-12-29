@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createAuthorizer } from '../src/identity/authorization.js'
+import { createAuthorizer, localWriteGrants } from '../src/identity/authorization.js'
 import { managementRoutes } from '../src/management/dispatch.js'
 
 function fixture(t) {
@@ -53,4 +53,27 @@ test('managed handlers cannot run under a missing or different policy', () => {
   const route = 'v1/plugin-user/change-role'
   const actions = managementRoutes({ [route]:local })
   assert.throws(() => actions[route]({ route:'v1/plugin-user/users' }), /Mismatched management route/)
+})
+
+test('the write transaction rechecks only grants used by the resolved route policy', async t => {
+  const { ctx, request } = fixture(t)
+  ctx.route = 'v1/plugin-user/update-user'
+  const permission = 'user-management.update-user'
+  const authorize = createAuthorizer({ request, iamSecret:() => 'internal-test' })
+  const required = () => localWriteGrants(ctx, ctx.route, permission)
+  for (const source of ['identity','legacy','identity','legacy-fallback','identity','offline']) {
+    request.mock.mockImplementation(async () => {
+      if (source === 'offline') throw new Error('offline')
+      return { status:200, data:{ data:{
+        outcome:{ decision:'allow', responseSource:source }, evidence:{ severity:'none' },
+        safety:{ permissionUnionApplied:false }
+      } } }
+    })
+    assert.equal(await authorize(ctx, permission), true)
+    assert.deepEqual(required(), source === 'identity' ? [] : [permission])
+    assert.deepEqual(localWriteGrants(ctx, ctx.route, 'other'), ['other'])
+  }
+  ctx.env.IDENTITY_IAM_AUTHZ_ROUTE_INTEGRATION_ENABLED = '0'
+  assert.deepEqual(required(), ['/' + ctx.route, permission])
+  assert.equal(request.mock.callCount(), 6)
 })

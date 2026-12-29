@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { changeRole, remove, update } from '../src/management/commands.js'
+import { actorRows } from './fixtures/management.js'
 
 function fixture({ missingGroup = false, current = { id:7, nickname:'current', status:10 } } = {}) {
   const writes = []
@@ -22,6 +23,8 @@ function fixture({ missingGroup = false, current = { id:7, nickname:'current', s
           return current
         },
         async query(sql, args) {
+          const actor = actorRows(sql, args)
+          if (actor) return actor
           if (/^(INSERT|UPDATE|DELETE)/.test(sql)) writes.push([sql, args])
           return []
         },
@@ -48,6 +51,8 @@ test('all management writes protect the locked target before validation, side ef
         transaction:work => work(db),
         async one(sql) { calls.push(sql); return { id:7 } },
         async query(sql, args) {
+          const rows = actorRows(sql, args, actor)
+          if (rows) return rows
           calls.push(sql)
           assert.deepEqual(args, ['7'])
           return roles.map(name => ({ name, item_name:name }))
@@ -71,7 +76,9 @@ test('protected password updates deny before preflight feedback and check again 
     const db = {
       transaction:work => work(db),
       async one() { return { id:7, username:'fixture' } },
-      async query(sql) {
+      async query(sql, args) {
+        const actor = actorRows(sql, args)
+        if (actor) return actor
         reads.push(sql)
         const name = promoted && reads.length === 1 ? 'user' : 'root'
         return [{ name, item_name:name }]

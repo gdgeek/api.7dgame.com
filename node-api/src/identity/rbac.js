@@ -20,7 +20,7 @@ export async function unsupportedRules(db, routes) {
   return rows.filter(row => !ruleType(row.rule_data)).length
 }
 
-function permissionRows(db, userId, names) {
+function permissionRows(db, userId, names, lock = false) {
   // DbManager rejects a user with no assignments before evaluating
   // any rule. This keeps object lookup errors private after revocation.
   // Traverse only paths leading to this permission. A rule on an intermediate
@@ -36,7 +36,7 @@ function permissionRows(db, userId, names) {
     LEFT JOIN auth_rule b ON b.name=i.rule_name
     LEFT JOIN auth_assignment a ON a.item_name=i.name AND a.user_id=?
     LEFT JOIN auth_item_child c ON c.child=i.name
-    WHERE EXISTS (SELECT 1 FROM auth_assignment WHERE user_id=?)`,
+    WHERE EXISTS (SELECT 1 FROM auth_assignment WHERE user_id=?)` + (lock ? ' LOCK IN SHARE MODE' : ''),
     [names, userId, userId])
 }
 
@@ -45,4 +45,16 @@ export async function can(ctx, permission) {
   const names = permissionCandidates(permission)
   const rows = await permissionRows(ctx.db, String(ctx.user.id), names)
   return hasGrant(names, rows, name => checkObjectRule(ctx, name))
+}
+
+// Lock one graph but evaluate each requirement separately. A wildcard on a
+// route must never satisfy a missing named grant, or vice versa.
+export async function lockedGrants(ctx, permissions) {
+  if (!permissions.length) return true
+  const checks = permissions.map(permissionCandidates)
+  const rows = await permissionRows(ctx.db, String(ctx.user.id), [...new Set(checks.flat())], true)
+  for (const names of checks) {
+    if (!await hasGrant(names, rows, name => checkObjectRule(ctx, name))) return false
+  }
+  return true
 }

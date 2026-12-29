@@ -3,6 +3,7 @@ import test from 'node:test'
 import { error } from '../src/http.js'
 import { userRoutes } from '../src/identity/users.js'
 import { update } from '../src/management/commands.js'
+import { actorRows } from './fixtures/management.js'
 
 const duplicate = () => Object.assign(new Error('database details'), { errno:1062 })
 
@@ -36,7 +37,9 @@ test('only a duplicate address belonging to another user reports an email confli
           lookups.push([sql, args])
           return scenario === 'unknown' ? null : { id:scenario === 'same-user' ? 7 : 8 }
         },
-        async query(sql) {
+        async query(sql, args) {
+          const actor = actorRows(sql, args)
+          if (actor) return actor
           if (sql.includes('FROM auth_assignment')) return []
           if (scenario === 'connection') throw new Error('database unavailable')
           if (scenario === 'profile' && sql.startsWith('UPDATE user SET')) return { affectedRows:1 }

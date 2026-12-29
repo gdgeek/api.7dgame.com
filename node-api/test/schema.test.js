@@ -231,6 +231,31 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       }), e => e === rollback)
     })
 
+    await t.test('target writes require the current operator, action grant and rank, even after preflight', async () => {
+      const rollback = new Error('discard operator changes')
+      await assert.rejects(db.transaction(async tx => {
+        const ctx = { db:tx, user:{ id:2, roles:['admin'] }, error, env:{},
+          body:{ id:1, role:'admin', nickname:'not saved' }, status:n => assert.equal(n, 403) }
+        const original = await tx.one('SELECT nickname FROM user WHERE id=1')
+        await tx.query("DELETE FROM auth_assignment WHERE user_id='2'")
+        await tx.query("INSERT INTO auth_assignment (user_id,item_name) VALUES ('2','manager')")
+        for (const [action, command] of [['update-user',update], ['delete-user',remove], ['change-role',changeRole]]) {
+          const route = '@restful/v1/plugin-user/' + action
+          await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES ('2',?)", [route])
+          assert.equal((await command(ctx)).code, 2003)
+          await tx.query("DELETE FROM auth_assignment WHERE user_id='2' AND item_name=?", [route])
+        }
+        await tx.query("INSERT INTO auth_assignment(user_id,item_name) VALUES " +
+          "('2','@restful/v1/plugin-user/change-role'), ('2','user-management.change-role')")
+        assert.equal((await changeRole(ctx)).code, 2005)
+        await tx.query('UPDATE user SET status=0 WHERE id=2')
+        for (const command of [update, remove, changeRole]) await assert.rejects(command(ctx), { status:401 })
+        assert.deepEqual(await tx.one('SELECT nickname FROM user WHERE id=1'), original)
+        assert.deepEqual(await tx.query("SELECT item_name FROM auth_assignment WHERE user_id='1'"), [{ item_name:'user' }])
+        throw rollback
+      }), err => err === rollback)
+    })
+
     await t.test('plugin management protects root by role definition and keeps assignment spelling in profiles', async () => {
       const rollback = new Error('discard protected accounts')
       await assert.rejects(db.transaction(async tx => {
@@ -610,7 +635,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       // The outer preflight cannot see a competing commit yet. All writes
       // and reads in the transaction use the actual MySQL connection.
       const stale = { ...db, one:async () => null }
-      const ctx = body => ({ db:stale, body, user:{ roles:['root'] }, status:code => statuses.push(code) })
+      const ctx = body => ({ db:stale, body, user:{ id:2, roles:['admin'] }, status:code => statuses.push(code) })
       const duplicate = { username:'FIXTURE_ONE', password, role:'user' }
       assert.deepEqual(await create(ctx(duplicate)), { code:4002, message:'用户名已存在' })
       const group = await batch(ctx({ users:[duplicate, { ...duplicate, username:'other_row' }] }))

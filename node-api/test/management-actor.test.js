@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { error } from '../src/http.js'
+import { changeRole, remove, update } from '../src/management/commands.js'
+
+const commands = { 'update-user':update, 'delete-user':remove, 'change-role':changeRole }
+
+test('local target writes recheck the operator before touching target data', async () => {
+  for (const [name, command] of Object.entries(commands)) {
+    for (const state of ['removed', 'inactive', 'revoked']) {
+      let status = 200
+      const queries = []
+      const db = {
+        transaction:fn => fn(db),
+        one:async () => assert.fail('Target read before checking operator'),
+        async query(sql, args) {
+          queries.push(sql)
+          if (sql.startsWith('SELECT id,status FROM user ')) {
+            assert.deepEqual(args, [[2,9]])
+            return state === 'removed' ? [] : [{ id:9, status:state === 'inactive' ? 0 : 10 }]
+          }
+          assert.match(sql, /LOCK IN SHARE MODE$/)
+          return []
+        },
+      }
+      const ctx = { route:'v1/plugin-user/' + name, db, error, user:{ id:9, roles:['admin'] },
+        env:{}, body:{ id:2, nickname:'edited', role:'manager' }, status:n => { status = n } }
+      if (state === 'revoked') {
+        assert.deepEqual(await command(ctx), { code:2003, message:'没有权限执行此操作' })
+        assert.equal(status, 403)
+      } else {
+        await assert.rejects(command(ctx), { status:401 })
+      }
+      assert.match(queries[0], /ORDER BY id FOR UPDATE$/)
+    }
+  }
+})

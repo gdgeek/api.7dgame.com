@@ -1,4 +1,6 @@
 import { accountSaveOptions, initializeAccount } from '../identity/account-initialization.js'
+import { HttpError } from '../http.js'
+import { targetWrite } from './actor.js'
 import { deleteLockedAccount, deletionOptions } from '../identity/account-deletion.js'
 import { AccountConflict, findUsername, writeAccountRow } from '../identity/account-conflict.js'
 import { replaceAccountRoles } from '../identity/role-assignment.js'
@@ -151,11 +153,12 @@ export async function update(ctx) {
     passwordHash = await hashPassword(body.password)
   }
   try {
-    return await db.transaction(async tx => {
+    return await targetWrite(ctx, 'update-user', async operator => {
+      const tx = operator.db
       const current = await tx.one(
         'SELECT id,username,nickname,email,status,created_at,updated_at FROM user WHERE id=? FOR UPDATE', [body.id])
       if (!current) return missing(ctx)
-      const { denial, assigned } = await targetAccess(ctx, tx, current.id)
+      const { denial, assigned } = await targetAccess(operator, tx, current.id)
       if (denial) return denial
       const ids = await organizationIds(ctx, { updating: true, tx })
       if (ids !== null && !Array.isArray(ids)) return ids
@@ -181,6 +184,7 @@ export async function update(ctx) {
       return { code: 0, data }
     }, accountSaveOptions)
   } catch (error) {
+    if (error instanceof HttpError) throw error
     if (error instanceof AccountConflict) return conflict(ctx, error.field)
     return fail(ctx, 500, 5000, '更新用户失败')
   }
@@ -190,10 +194,11 @@ export async function remove(ctx) {
   const { id } = ctx.body
   if (!isId(id)) return missing(ctx)
   if (+id === +ctx.user.id) return fail(ctx, 403, 2007, '不能删除当前登录用户')
-  return ctx.db.transaction(async db => {
+  return targetWrite(ctx, 'delete-user', async operator => {
+    const { db } = operator
     const target = await db.one('SELECT id FROM user WHERE id=? FOR UPDATE', [id])
     if (!target) return missing(ctx)
-    const { denial } = await targetAccess(ctx, db, target.id)
+    const { denial } = await targetAccess(operator, db, target.id)
     if (denial) return denial
     const blocked = await deleteLockedAccount(db, target.id)
     if (blocked) return fail(ctx, 409, blocked.code, blocked.message)
@@ -207,16 +212,18 @@ export async function changeRole(ctx) {
   if (role === 'root') return invalid(ctx, '不允许通过此接口分配 root 角色')
   if (!isId(id)) return missing(ctx)
   try {
-    return await ctx.db.transaction(async db => {
+    return await targetWrite(ctx, 'change-role', async operator => {
+      const { db } = operator
       const target = await db.one('SELECT id,username,email,status,created_at,updated_at FROM user WHERE id=? FOR UPDATE', [id])
       if (!target) return missing(ctx)
-      const { denial, defined } = await targetAccess(ctx, db, target.id, { assigning:true })
+      const { denial, defined } = await targetAccess(operator, db, target.id, { assigning:true })
       if (denial) return denial
-      if (roleLevel(role) > highestLevel(ctx.user.roles)) return fail(ctx, 403, 2005, '不能赋予高于自己角色级别的角色')
+      if (roleLevel(role) > highestLevel(operator.user.roles)) return fail(ctx, 403, 2005, '不能赋予高于自己角色级别的角色')
       const { roles: next } = await replaceAccountRoles(db, id, role, defined)
       return { code: 0, data: { ...target, roles: next } }
     })
-  } catch {
+  } catch (error) {
+    if (error instanceof HttpError) throw error
     return fail(ctx, 500, 5000, '角色修改失败')
   }
 }

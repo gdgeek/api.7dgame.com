@@ -1,6 +1,14 @@
 import { digest, enabled } from './common.js'
 import { sharedRead, sharedWrite, usesRouteIam } from './route-policy.js'
 
+// Only a verified Identity decision can replace the local named grant. A
+// legacy decision (including fallback) still depends on the current grant.
+const identityGrant = Symbol('identityGrant')
+export function localWriteGrants(ctx, route, permission) {
+  if (!enabled(ctx.env?.IDENTITY_IAM_AUTHZ_ROUTE_INTEGRATION_ENABLED)) return ['/' + route, permission]
+  return ctx[identityGrant] === permission ? [] : [permission]
+}
+
 export const probe = ({ req, query, route }) => route === 'v1/organization/list' && req.method === 'GET' &&
   req.headers.origin?.toLowerCase() === 'https://d.dev.xrugc.com' && Object.keys(query).length === 1 &&
   query.iamAuthzProbe === 'wp3-subject-binding-v1'
@@ -65,11 +73,14 @@ export function createAuthorizer({ request, iamSecret }) {
     if (!validDecision(result)) return false
     if (probe(ctx)) ctx.probeEvidence = evidence(ctx.user, result)
     const { outcome, safety, evidence: proof } = result
-    return outcome.decision === 'allow' && !outcome.failClosed && outcome.responseSource !== 'fail-closed' &&
+    const allowed = outcome.decision === 'allow' && !outcome.failClosed && outcome.responseSource !== 'fail-closed' &&
       proof.severity !== 'p0' && !safety.permissionUnionApplied
+    if (allowed && outcome.responseSource === 'identity') ctx[identityGrant] = permission
+    return allowed
   }
 
   return async function authorize(ctx, permission) {
+    delete ctx[identityGrant]
     const local = await ctx.can(permission)
     if (sharedRead(ctx)) return local ? approveSharedRead(ctx, permission) : false
     // Identity rechecks delegated writes inside the transaction.

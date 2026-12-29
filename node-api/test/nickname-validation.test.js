@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { error } from '../src/http.js'
 import { userRoutes } from '../src/identity/users.js'
 import { batch, create, update } from '../src/management/commands.js'
+import { actorRows } from './fixtures/management.js'
 
 function fixture(charset = 'utf8mb3') {
   let status = 200
@@ -22,7 +23,9 @@ function fixture(charset = 'utf8mb3') {
       if (sql.includes('FROM user WHERE')) return { id: 1, username: 'learner', nickname: 'old' }
       assert.fail(sql)
     },
-    async query(sql) {
+    async query(sql, args) {
+      const actor = actorRows(sql, args)
+      if (actor) return actor
       if (!sql.startsWith('SELECT')) writes.push(sql)
       return []
     },
