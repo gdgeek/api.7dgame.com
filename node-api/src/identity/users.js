@@ -1,23 +1,10 @@
-import { containsPattern } from '../sql-pattern.js'
 import { error } from '../http.js'
-import { file, fileById } from '../assets/models.js'
+import { file } from '../assets/models.js'
+import { people, person } from './people.js'
+import { parseInfo, profile } from './profile.js'
 import { accessToken, revokeUserSessions } from './auth.js'
 import { enabled, ensureUserInfo, hashPassword, isId, localDate, now, organizations, passwordErrors, randomKey, roleNames, secretMatches } from './common.js'
 import { forwardSharedWrite, iamSecret, revocationSecret, shadow, sharedWrite, sharedWritePhase } from './provider.js'
-
-function parseInfo(value) {
-  if (typeof value !== 'string') return value
-  try { return JSON.parse(value) } catch { return value }
-}
-
-async function profile(ctx, id) {
-  // Older schemas allow multiple profiles. Match the row Identity updates.
-  const order = sharedWritePhase(ctx.env) === 'off' ? '' : ' ORDER BY id ASC'
-  const row = await ctx.db.one('SELECT * FROM user_info WHERE user_id=?' + order + ' LIMIT 1', [id])
-  if (!row) return null
-  const { user_id, avatar_id, id: infoId, ...rest } = row
-  return { ...rest, info: parseInfo(row.info), avatar: await fileById(ctx, avatar_id) }
-}
 
 const sorted = values => JSON.stringify(values.map(String).sort())
 const orgSet = values => sorted(values.map(org => org.id))
@@ -175,45 +162,6 @@ function admin(handler) {
     if (!ctx.user.roles.some(r => r === 'root' || r === 'admin')) ctx.error(403, '权限不足')
     return handler(ctx)
   }
-}
-
-function selectFields(ctx, row) {
-  const fields = String(ctx.query.fields ?? '').split(',').filter(Boolean)
-  return fields.length ? Object.fromEntries(Object.entries(row).filter(([key]) => fields.includes(key))) : row
-}
-
-async function people(ctx) {
-  const search = ctx.query.PersonSearch ?? {}
-  const filters = []
-  const params = []
-  for (const name of ['id', 'status', 'created_at', 'updated_at']) {
-    if (/^\d+$/.test(search[name])) { filters.push(name + '=?'); params.push(+search[name]) }
-  }
-  for (const name of ['username', 'nickname', 'email']) {
-    if (typeof search[name] === 'string' && search[name]) {
-      filters.push(name + ' LIKE ?')
-      params.push(containsPattern(search[name]))
-    }
-  }
-  const where = filters.length ? ' WHERE ' + filters.join(' AND ') : ''
-  const total = await ctx.db.one('SELECT COUNT(*) total FROM user' + where, params)
-  const { limit, offset } = ctx.paginate(+total.total)
-  const columns = 'id,username,nickname,email,created_at,email_verified_at'
-  const order = String(ctx.query.sort ?? '').split(',').filter(x => columns.split(',').includes(x.replace(/^-/, '')))
-    .map(x => x[0] === '-' ? x.slice(1) + ' DESC' : x).join(',') || 'id'
-  const rows = await ctx.db.query('SELECT ' + columns + ' FROM user' + where + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?', [...params, limit, offset])
-  for (const row of rows) {
-    row.roles = await roleNames(ctx.db, row.id)
-    row.avatar = (await profile(ctx, row.id))?.avatar ?? null
-    if (String(ctx.query.expand ?? '').split(',').includes('organizations')) row.organizations = await organizations(ctx.db, row.id)
-  }
-  return rows.map(row => selectFields(ctx, row))
-}
-
-async function person(ctx) {
-  const row = await ctx.db.one('SELECT nickname,username,id FROM user WHERE id=?', [ctx.params.id])
-  if (!row) return null
-  return selectFields(ctx, { nickname: row.nickname, username: row.username, roles: await roleNames(ctx.db, row.id) })
 }
 
 async function assign(ctx, db, id) {

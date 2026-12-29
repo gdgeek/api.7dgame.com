@@ -96,19 +96,29 @@ test('shared profile reads select the smallest id across duplicate rows without 
   t.after(() => db.close())
   db.exec(`
     CREATE TABLE user_info(id INT UNIQUE, user_id INT, info TEXT, gold INT, points INT, avatar_id INT);
-    CREATE TABLE file(id INT, url TEXT);
+    CREATE TABLE file(id INT, url TEXT, md5 TEXT, type TEXT, filename TEXT, size INT, key TEXT);
     CREATE TABLE user(id INT, username TEXT, nickname TEXT, email TEXT, created_at INT, email_verified_at INT);
     INSERT INTO user VALUES(7, 'fixture', NULL, NULL, 0, NULL);
+    INSERT INTO user VALUES(8, 'no-avatar', NULL, NULL, 0, NULL);
     INSERT INTO user_info VALUES(1, 8, NULL, 1, 1, NULL);
+    INSERT INTO user_info VALUES(9, 8, NULL, 1, 1, 3);
   `)
   for (let id = 8; id >= 2; id--) {
     db.prepare('INSERT INTO user_info VALUES(?, 7, ?, ?, ?, ?)').run(id, JSON.stringify({ id }), id, 10 * id, id)
-    db.prepare('INSERT INTO file VALUES(?, ?)').run(id, 'avatar-' + id)
+    db.prepare('INSERT INTO file(id,url) VALUES(?, ?)').run(id, 'avatar-' + id)
   }
   const before = db.prepare('SELECT * FROM user_info ORDER BY id').all()
   ctx.paginate = () => ({ limit: 10, offset: 0 })
   ctx.db.one = async (sql, args) => db.prepare(sql).get(...args)
-  ctx.db.query = async (sql, args) => sql.startsWith('SELECT id,username,') ? db.prepare(sql).all(...args) : []
+  ctx.db.query = async (sql, args) => {
+    if (sql.startsWith('SELECT id,username,')) return db.prepare(sql).all(...args)
+    if (sql.includes('FROM user_info')) {
+      // SQLite requires one placeholder per ID where mysql2 expands the array.
+      const [ids] = args
+      return db.prepare(sql.replace('IN (?)', 'IN (' + ids.map(() => '?').join(',') + ')')).all(...ids)
+    }
+    return []
+  }
   for (const phase of ['accounts', 'access']) {
     ctx.env.IDENTITY_SHARED_WRITE_PHASE = phase
     for (const path of ['/v1/user/info', '/v1/user/get-data']) {
@@ -117,7 +127,9 @@ test('shared profile reads select the smallest id across duplicate rows without 
       assert.equal(userInfo.avatar.url, 'avatar-2')
       assert.deepEqual([userInfo.gold, userInfo.points], [2, 20])
     }
-    assert.equal((await call('GET', '/v1/people'))[0].avatar.url, 'avatar-2')
+    const people = await call('GET', '/v1/people')
+    assert.equal(people[0].avatar.url, 'avatar-2')
+    assert.equal(people[1].avatar, null)
   }
   assert.deepEqual(db.prepare('SELECT * FROM user_info ORDER BY id').all(), before)
   ctx.env.IDENTITY_SHARED_WRITE_PHASE = 'off'
