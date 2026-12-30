@@ -15,6 +15,7 @@ import { lifecycleRoutes } from '../src/identity/lifecycle.js'
 import { userRoutes } from '../src/identity/users.js'
 import { routes as educationRoutes } from '../src/education.js'
 import { routes as organizationRoutes } from '../src/organizations.js'
+import { routes as sceneRoutes } from '../src/scenes/index.js'
 import { error } from '../src/http.js'
 import { users } from '../src/management/queries.js'
 import { batch, changeRole, create, remove, update } from '../src/management/commands.js'
@@ -693,6 +694,55 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
         return responses
       } finally { clearTimeout(timer) }
     }
+
+    await t.test('a concurrent edit cannot mix scene attributes and a later script into one revision', async () => {
+      for (const [type, field] of [['verse','name'], ['meta','title']]) {
+        const { insertId:id } = await db.query(
+          `INSERT INTO ${type}(author_id,${field}) VALUES(1,'first')`)
+        try {
+          await db.query(`INSERT INTO ${type}_code(${type}_id,js) VALUES(?,'first')`, [id])
+          for (const action of ['index','view']) {
+            const read = source => sceneRoutes['v1/' + type + '/' + action]({
+              db:source, error, params:{ id }, user:{ id:1 }, paginate:() => ({ limit:20, offset:0 }),
+              query:{ fields:'id,' + field + ',serverRevision', expand:'js', sort:'-id' },
+            })
+            const get = async source => {
+              const result = await read(source)
+              return action === 'index' ? result.find(row => row.id === id) : result
+            }
+            const previous = await get(db)
+            // Commit both writes on a different connection once the main row has been read.
+            let edited = false
+            const observe = reader => ({
+              ...reader,
+              async query(sql, args) {
+                const rows = await reader.query(sql, args)
+                if (!edited && sql.startsWith('SELECT ' + type + '.*')) {
+                  edited = true
+                  await db.transaction(async writer => {
+                    await writer.query(`UPDATE ${type} SET ${field}=? WHERE id=?`, [action,id])
+                    await writer.query(`UPDATE ${type}_code SET js=? WHERE ${type}_id=?`, [action,id])
+                  })
+                }
+                return rows
+              },
+            })
+            const during = await get({
+              ...observe(db),
+              transaction:(read, options) => db.transaction(tx => read(observe(tx)), options),
+            })
+            assert.ok(edited)
+            assert.deepEqual(during, previous)
+            const current = await get(db)
+            assert.equal(current[field], action)
+            assert.equal(current.js, action)
+            assert.notEqual(current.serverRevision, previous.serverRevision)
+          }
+        } finally {
+          await db.query(`DELETE FROM ${type} WHERE id=?`, [id])
+        }
+      }
+    })
 
     await t.test('school sorting and principal filtering share the same legacy column and snapshot', async () => {
       const { insertId } = await db.query(

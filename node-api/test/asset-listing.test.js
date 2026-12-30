@@ -5,7 +5,7 @@ import { error } from '../src/http.js'
 
 function fixture(domain, rows, query, relations = {}) {
   const calls = []
-  const db = {
+  const reader = {
     async one(sql, args) { return (await this.query(sql, args))[0] ?? null },
     async query(sql, args) {
       calls.push({ sql, args })
@@ -17,6 +17,7 @@ function fixture(domain, rows, query, relations = {}) {
       assert.fail('Unexpected statement ' + sql)
     }
   }
+  const db = domain === 'prefab' ? { transaction:read => read(reader) } : reader
   const route = 'v1/' + domain + '/index'
   const list = () => crudRoutes[route]({
     db, route, query, user: { id: 5, status: 10 }, error, header() {},
@@ -45,6 +46,31 @@ test('asset paging keeps valid multi-column priorities and resolves ties by id',
     assert.deepEqual(args, ['resource', 'space'].includes(domain) ? [5,50,0] : [50,0])
     if (domain === 'prefab') assert.match(sql, /prefab=1/)
     if (domain === 'resource') assert.match(sql, /type<>'subtitle'/)
+  }
+})
+
+test('prefab and space details read the scene and its script on the snapshot connection', async () => {
+  for (const domain of ['prefab', 'space']) {
+    const prefab = domain === 'prefab'
+    const query = prefab ? { fields:'id', expand:'js' } : { fields:'id,verses.id', expand:'verses.js' }
+    const db = {
+      async transaction(read, options) {
+        assert.deepEqual(options, { isolation:'REPEATABLE READ', readOnly:true })
+        return read({
+          async one(sql, args) { return (await this.query(sql, args))[0] },
+          async query(sql) {
+            if (sql.startsWith('SELECT * FROM meta WHERE')) return [{ id:1, prefab:1 }]
+            if (sql.startsWith('SELECT * FROM space WHERE')) return [{ id:1, user_id:5 }]
+            if (sql.includes('FROM verse v JOIN verse_space')) return [{ linked_space:1, id:2 }]
+            if (sql.includes('FROM meta_code WHERE')) return [{ meta_id:1, js:'meta' }]
+            if (sql.includes('FROM verse_code WHERE')) return [{ verse_id:2, js:'verse' }]
+            assert.fail('Unexpected statement ' + sql)
+          },
+        })
+      },
+    }
+    const result = await crudRoutes['v1/' + domain + '/view']({ db, error, params:{ id:1 }, user:{ id:5 }, query })
+    assert.deepEqual(result, prefab ? { id:1, js:'meta' } : { id:1, verses:[{ id:2, js:'verse' }] })
   }
 })
 

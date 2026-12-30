@@ -43,7 +43,7 @@ test('space lists load verses once and retain membership flags, order and empty 
     fields:'id,verses.id,verses.editable,verses.viewable,verses.author.roles',
     expand:'verses.author',
   })
-  const result = await crudRoutes['v1/space/index'](ctx)
+  const result = await crudRoutes['v1/space/index']({ ...ctx, db:{ transaction:read => read(ctx.db) } })
   assert.deepEqual(result, [
     { id:1, verses:[
       { id:22, editable:true, viewable:true, author:{ roles:['user'] } },

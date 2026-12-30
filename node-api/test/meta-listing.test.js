@@ -8,6 +8,7 @@ function fixture(query, links = [[5, 11], [5, 7], [5, 11], [6, 7], [6, 90]]) {
   const rows = [5, 6, 9].map(id => ({ id, author_id: 1, title: 'title' + id, prefab: 1 }))
   const calls = []
   const db = {
+    transaction:read => read(db),
     async one(sql, args) { return (await this.query(sql, args))[0] },
     async query(sql, args) {
       validateBindings(sql, args)

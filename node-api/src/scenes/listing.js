@@ -1,3 +1,4 @@
+import { readSnapshot } from '../database.js'
 import { containsPattern } from '../sql-pattern.js'
 import { filterFields, organizationReader, publicScene, serialize, serializePage, sharedOrganization, viewable } from './models.js'
 
@@ -93,11 +94,20 @@ function pageOrder(type, managed, sort) {
 }
 
 export async function list(ctx, type, scope = 'index') {
-  const { db, query: q, params, user } = ctx
   const detail = scope.endsWith('-scene') || scope === 'view'
   const action = scope.replace(/-scene$/, '')
-  const managed = action === 'all' || action === 'organization'
+  // ctx.can uses the request pool. Check it before reserving the reader connection.
   if (['all', 'by-property'].includes(action)) await requireRoot(ctx)
+  if (type === 'verse' || type === 'meta') {
+    // The attributes, script and projected relations must describe the same revision.
+    return readSnapshot(ctx.db, db => readList({ ...ctx, db }, type, action, detail))
+  }
+  return readList(ctx, type, action, detail)
+}
+
+async function readList(ctx, type, action, detail) {
+  const { db, query: q, params, user } = ctx
+  const managed = action === 'all' || action === 'organization'
   if (action === 'organization') await requireOrganization(ctx)
   if (managed && !detail) validate(ctx)
 
@@ -108,7 +118,7 @@ export async function list(ctx, type, scope = 'index') {
     values.push(...params)
   }
 
-  if (type !== 'verse_space' && !(detail && (managed || (scope === 'view' && type === 'verse')))) search(ctx, type, managed, add)
+  if (type !== 'verse_space' && !(detail && (managed || (action === 'view' && type === 'verse')))) search(ctx, type, managed, add)
   if (type === 'verse_space') {
     add('space.user_id=?', user.id)
   } else if (type === 'tags') {
@@ -156,7 +166,7 @@ export async function list(ctx, type, scope = 'index') {
       const reason = { organization: 'Organization scene not found', 'by-property': 'Scene not associated with property' }[action]
       ctx.error(404, reason ?? (type === 'meta' ? 'Meta not found' : managed ? 'Verse not found' : 'Object not found: ' + params.id))
     }
-    if (scope === 'view' && type === 'verse' && !await viewable(ctx, row)) ctx.error(403, 'You are not allowed to view this scene')
+    if (action === 'view' && type === 'verse' && !await viewable(ctx, row)) ctx.error(403, 'You are not allowed to view this scene')
     return serialize(ctx, type, row)
   }
   const total = Number((await db.one('SELECT COUNT(*) AS total' + from, values)).total)

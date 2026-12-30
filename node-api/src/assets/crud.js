@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import mime from 'mime-types'
+import { readSnapshot } from '../database.js'
 import { containsPattern } from '../sql-pattern.js'
 import { columnTextError, textError } from '../mysql-text.js'
 import { throttle } from '../identity/common.js'
@@ -8,7 +9,7 @@ import { serialize, serializePage, syncMetaResources } from '../scenes/models.js
 import { spacePage } from '../scenes/space-relations.js'
 import { decoded as decodePhp } from '../scenes/canonical.js'
 import { requireManagement, subtitlesEnabled } from './access.js'
-import { compactData, decoded, file, phototype, pick, resource, space, withSubtitleAvailability } from './models.js'
+import { compactData, decoded, file, format, phototype, pick, resource, space, withSubtitleAvailability } from './models.js'
 import { pageRelations } from './page-relations.js'
 import { deleteUnusedLockedFiles, removeUnusedResourceFiles } from './resource-file-cleanup.js'
 import { initialize } from './initialization.js'
@@ -333,6 +334,20 @@ async function remove(ctx, model, previous) {
   return null
 }
 
+function readsScenes(domain, query) {
+  if (domain === 'prefab') return true
+  if (domain !== 'space') return false
+  // Leave validation of array elements to the renderer, after the ownership check.
+  return Array.isArray(query.expand) || format(query).expand('verses')
+}
+
+async function readAsset(ctx, model, action) {
+  if (action === 'index') return listing(ctx, model)
+  const row = await find(ctx, model, false)
+  if (model.table === 'resource') await withSubtitleAvailability(ctx, [row])
+  return model.render(ctx, row, ctx.query)
+}
+
 export const crudRoutes = { 'v1/phototype/by-type': byType }
 for (const [domain, model] of Object.entries(models)) {
   for (const action of ['index', 'view', 'create', 'update', 'delete']) {
@@ -341,11 +356,11 @@ for (const [domain, model] of Object.entries(models)) {
         const limited = await throttle(ctx, 'rate_limit:ip:user_' + ctx.user.id, 100, 60)
         if (limited) return limited
       }
-      if (action === 'index') return listing(ctx, model)
-      if (action === 'view') {
-        const row = await find(ctx, model, false)
-        if (domain === 'resource') await withSubtitleAvailability(ctx, [row])
-        return model.render(ctx, row, ctx.query)
+      if (action === 'index' || action === 'view') {
+        if (readsScenes(domain, ctx.query)) {
+          return readSnapshot(ctx.db, db => readAsset({ ...ctx, db }, model, action))
+        }
+        return readAsset(ctx, model, action)
       }
       const files = action === 'delete' ? [] : fileFields(model).map(key => ctx.body[key])
       return fileLinkWrite(ctx, files, async tx => {

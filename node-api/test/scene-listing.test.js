@@ -2,6 +2,40 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { list } from '../src/scenes/listing.js'
 import { serializePage } from '../src/scenes/models.js'
+import { error } from '../src/http.js'
+
+test('scene reads check root before borrowing the snapshot connection', async () => {
+  for (const scope of ['all', 'all-scene', 'by-property', 'by-property-scene']) {
+    const events = []
+    const db = {
+      async transaction(read, options) {
+        events.push('snapshot')
+        assert.deepEqual(options, { isolation:'REPEATABLE READ', readOnly:true })
+        return read({
+          async one(sql) {
+            if (sql.startsWith('SELECT id FROM property')) return { id:5 }
+            if (sql.startsWith('SELECT COUNT')) return { total:1 }
+            return { id:2, author_id:7 }
+          },
+          async query(sql) {
+            assert.match(sql, /^SELECT verse\.\*/)
+            return [{ id:2, author_id:7 }]
+          },
+        })
+      },
+    }
+    const ctx = {
+      db, error, user:{ id:7 }, params:{ id:2 }, query:{ fields:'id', propertyId:5 },
+      can:async name => { events.push(name); return true },
+      paginate:() => ({ limit:10, offset:0 }),
+    }
+    const result = await list(ctx, 'verse', scope)
+    assert.deepEqual(result, scope.endsWith('-scene') ? { id:2 } : [{ id:2 }])
+    assert.deepEqual(events, ['root', 'snapshot'])
+    await assert.rejects(list({ ...ctx, can:async () => false }, 'verse', scope), { status:403 })
+    assert.deepEqual(events, ['root', 'snapshot'])
+  }
+})
 
 test('the page order ends with a unique ID while keeping the requested direction', async () => {
   for (const [type, scope, sort, order] of [
@@ -15,6 +49,7 @@ test('the page order ends with a unique ID while keeping the requested direction
   ]) {
     const statements = []
     const db = {
+      transaction:read => read(db),
       async one() { return { total:30 } },
       async query(sql) { statements.push(sql); return [] },
     }
