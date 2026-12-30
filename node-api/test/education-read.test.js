@@ -13,6 +13,10 @@ function fixture(query, size = 501) {
   const statements = []
   const students = Array.from({ length:size }, (_, i) => ({ id:i + 1, class_id:7, user_id:size - i }))
   const db = {
+    async transaction(read, options) {
+      assert.deepEqual(options, { isolation:'REPEATABLE READ', readOnly:true })
+      return read(db)
+    },
     async one(sql, args) { return (await this.query(sql, args))[0] ?? null },
     async query(sql, args = []) {
       validateBindings(sql, args)
@@ -41,6 +45,31 @@ function fixture(query, size = 501) {
     paginate:() => ({ limit:50, offset:0 }) }
   return { ctx, statements, load:() => routes['v1/edu-class/index'](ctx) }
 }
+
+test('school lists map the public principal sort to the stored column once per request', async () => {
+  for (const column of ['principal','principal_id']) {
+    for (const action of ['index','principal']) {
+      const statements = []
+      const tx = {
+        async one(sql) {
+          statements.push(sql)
+          if (sql.startsWith('SHOW COLUMNS')) return column === 'principal_id' ? { Field:column } : null
+          return { n:2 }
+        },
+        async query(sql) { statements.push(sql); return [] },
+      }
+      const db = { async transaction(read, options) {
+        assert.deepEqual(options, { isolation:'REPEATABLE READ', readOnly:true })
+        return read(tx)
+      } }
+      const ctx = { db, query:{ sort:'-principal_id' }, user:{ id:7 }, paginate:() => ({ limit:1, offset:0 }) }
+      await routes['v1/edu-school/' + action](ctx)
+      assert.equal(statements.filter(q => q.startsWith('SHOW COLUMNS')).length, 1)
+      assert.ok(statements.at(-1).endsWith(' ORDER BY ' + column + ' DESC, id DESC LIMIT ? OFFSET ?'))
+      if (action === 'principal') assert.ok(statements.at(-1).includes(' WHERE ' + column + '=?'))
+    }
+  }
+})
 
 test('class rosters batch large lists and keep separate account and enrollment projections', async () => {
   const { statements, load } = fixture({ fields:'id', expand:'students,eduStudents' })

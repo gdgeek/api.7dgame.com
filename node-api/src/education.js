@@ -1,99 +1,18 @@
 import { isDeepStrictEqual } from 'node:util'
-import { containsPattern } from './sql-pattern.js'
 import { phpJson } from './format.js'
-import { principalColumn } from './database.js'
+import { principalColumn, readSnapshot } from './database.js'
 import { decoded } from './assets/models.js'
-import { educationFields, references } from './education/fields.js'
+import { educationFields, models, references, table } from './education/fields.js'
 import { fileLinkWrite, referenceWrite, validFileLink } from './assets/file-link-write.js'
-import { groupPage } from './education/group-models.js'
+import { list, model } from './education/listing.js'
 import { enrollmentWrite, isEnrollment, validateEnrollment } from './education/enrollment.js'
-import { schoolPage } from './education/school-models.js'
-import { serializePage, filterFields } from './scenes/models.js'
+import { filterFields } from './scenes/models.js'
 import { create } from './scenes/writes.js'
 
-const models = {
-  'edu-school': { fields: ['name','image_id','info','principal_id'], required: ['name'], timestamps: true },
-  'edu-class': { fields: ['name','image_id','info','school_id'], required: ['school_id'], timestamps: true },
-  group: { fields: ['name','image_id','info','description'], timestamps: true },
-  'edu-student': { fields: ['user_id','class_id'], required: ['user_id','class_id'] },
-  'edu-teacher': { fields: ['user_id','class_id'], required: ['user_id','class_id'] },
-  'group-verse': { fields: ['group_id','verse_id'], required: ['verse_id','group_id'] },
-}
-const table = type => '`' + type.replace('-', '_') + '`'
 const child = (db, type, id) => id ? db.one('SELECT * FROM ' + table(type) + ' WHERE id=?', [id]) : null
 
 async function joined(ctx, row) {
   return +row.user_id === +ctx.user.id || !!await ctx.db.one('SELECT id FROM group_user WHERE group_id=? AND user_id=?',[row.id,ctx.user.id])
-}
-
-async function project(ctx, type, rows) {
-  if (type === 'group') return groupPage(ctx, rows)
-  if (type === 'verse') return serializePage(ctx, type, rows, { detail:true })
-  if (type === 'group-verse') return rows.map(row => filterFields(row, ctx.query))
-  return schoolPage(ctx, type, rows)
-}
-
-async function model(ctx, type, row) {
-  return row ? (await project(ctx, type, [row]))[0] : null
-}
-
-async function list(ctx,type,action) {
-  const { db, query, params, user } = ctx
-  const conditions = [], values = []
-  const add = (sql, value) => { conditions.push(sql); values.push(value) }
-  let sort
-  if (type === 'edu-class') {
-    if (action === 'by-teacher' || action === 'by-student') {
-      const link = action === 'by-student' ? 'edu_student' : 'edu_teacher'
-      const rows = await db.query('SELECT c.* FROM edu_class c JOIN ' + link +
-        ' t ON t.class_id=c.id WHERE t.user_id=?',[user.id])
-      return schoolPage(ctx, type, rows)
-    }
-    if (action === 'teacher-me') add('id IN (SELECT class_id FROM edu_teacher WHERE user_id=?)',user.id)
-    if (action === 'teacher-me' || action === 'index') {
-      if (query.school_id) add('school_id=?',query.school_id)
-      sort = '-created_at'
-    }
-    if (action === 'index') {
-      for (const field of ['id','image_id']) if (query[field]) add(field + '=?',query[field])
-      for (const field of ['info','name']) if (query[field]) add(field + ' LIKE ?',containsPattern(query[field]))
-    }
-  } else if (action === 'principal') {
-    add((await principalColumn(db)) + '=?',user.id)
-    if (query.search) add('name LIKE ?',containsPattern(query.search))
-    sort = '-created_at'
-  } else if (action === 'get-groups') {
-    add('id IN (SELECT group_id FROM edu_class_group WHERE class_id=?)',params.id)
-    const filter = query.GroupSearch || {}
-    for (const field of ['id','user_id','image_id','created_at','updated_at']) if (filter[field]) add(field + '=?',filter[field])
-    for (const field of ['name','description','info']) if (filter[field]) add(field + ' LIKE ?',containsPattern(filter[field]))
-  } else if (action === 'get-verses') {
-    add('id IN (SELECT verse_id FROM group_verse WHERE group_id=?)',params.id)
-    const filter = query.VerseSearch || {}
-    for (const field of ['name','info','data']) if (filter[field]) add(field + ' LIKE ?',containsPattern(filter[field]))
-    sort = '-id'
-  } else if (action === 'me') add('user_id=?',user.id)
-  const sql = ' FROM ' + table(type) + (conditions.length ? ' WHERE ' + conditions.join(' AND ') : '')
-  const unpaged = action === 'me'
-  let suffix = ''
-  if (!unpaged) {
-    const order = String(query.sort || sort || '').split(',')[0]
-    const key = order.replace(/^-/,'')
-    const columns = ['id', ...(models[type]?.fields ?? ['name','author_id'])]
-    if (models[type]?.timestamps || type === 'verse') columns.push('created_at','updated_at')
-    if (columns.includes(key)) {
-      // Different LIMIT offsets can otherwise skip rows tied on the sort key.
-      const direction = order.startsWith('-') ? ' DESC' : ' ASC'
-      suffix = ' ORDER BY ' + key + direction + (key === 'id' ? '' : ', id' + direction)
-    }
-    const { n } = await db.one('SELECT COUNT(*) n' + sql,values)
-    const { limit, offset } = ctx.paginate(n, 20, 50, type === 'edu-class' && action === 'index')
-    suffix += ' LIMIT ? OFFSET ?'
-    values.push(limit,offset)
-  }
-  const rows = await db.query('SELECT *' + sql + suffix,values)
-  if (type === 'edu-student' && action === 'me') return model(ctx,type,rows[0])
-  return project(ctx, type, rows)
 }
 
 async function find(ctx, type, id, lock = false) {
@@ -155,9 +74,7 @@ async function save(ctx,type,existing,body = ctx.body) {
   return { row }
 }
 
-async function crud(ctx,type,action) {
-  if (action === 'index') return list(ctx,type,action)
-  if (action === 'view') return model(ctx,type,await find(ctx,type,ctx.params.id))
+async function mutate(ctx,type,action) {
   const files = action !== 'delete' && models[type].fields.includes('image_id') ? [ctx.body.image_id] : []
   const users = action !== 'delete' && type === 'edu-school' ? [ctx.body.principal_id] : []
   return referenceWrite(ctx, { files, users }, async tx => {
@@ -259,14 +176,21 @@ async function group(ctx,action) {
 }
 
 const transaction = (handler, options) => ctx => ctx.db.transaction(db => handler({...ctx,db}), options)
+const snapshot = read => ctx => readSnapshot(ctx.db, db => read({ ...ctx, db }))
 export const routes = {}
 for (const type of Object.keys(models)) {
-  for (const action of ['index','view','create','update','delete']) routes['v1/' + type + '/' + action] = ctx => crud(ctx,type,action)
+  const view = async ctx => model(ctx, type, await find(ctx, type, ctx.params.id))
+  routes['v1/' + type + '/index'] = snapshot(ctx => list(ctx, type, 'index'))
+  // A group-verse link has no related records to load.
+  routes['v1/' + type + '/view'] = type === 'group-verse' ? view : snapshot(view)
+  for (const action of ['create','update','delete']) routes['v1/' + type + '/' + action] = ctx => mutate(ctx,type,action)
 }
 for (const [type, actions] of Object.entries({
   'edu-class':['by-teacher','by-student','teacher-me','get-groups'], 'edu-school':['principal'], 'edu-student':['me'], 'edu-teacher':['me'],
 })) {
-  for (const action of actions) routes['v1/' + type + '/' + action] = ctx => list(ctx, action === 'get-groups' ? 'group' : type, action)
+  for (const action of actions) {
+    routes['v1/' + type + '/' + action] = snapshot(ctx => list(ctx, action === 'get-groups' ? 'group' : type, action))
+  }
 }
 for (const action of ['teacher','remove-teacher','create-group','join']) {
   const path = action === 'join' ? 'edu-student' : 'edu-class'
@@ -275,7 +199,8 @@ for (const action of ['teacher','remove-teacher','create-group','join']) {
     ? ctx => fileLinkWrite(ctx, [ctx.body.image_id], tx => membership(tx,action))
     : transaction(ctx => membership(ctx,action), options)
 }
-for (const action of ['join','leave','get-verses','create-verse','delete-verse']) {
+routes['v1/group/get-verses'] = snapshot(ctx => group(ctx, 'get-verses'))
+for (const action of ['join','leave','create-verse','delete-verse']) {
   routes['v1/group/' + action] = action === 'create-verse'
     ? ctx => fileLinkWrite(ctx, [ctx.body.image_id], tx => group(tx,action))
     : transaction(ctx => group(ctx,action))

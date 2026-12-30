@@ -694,6 +694,32 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       } finally { clearTimeout(timer) }
     }
 
+    await t.test('school sorting and principal filtering share the same legacy column and snapshot', async () => {
+      const { insertId } = await db.query(
+        "INSERT INTO edu_school(name,principal,created_at,updated_at) VALUES('Transfer fixture',1,NOW(),NOW())")
+      const transfer = {
+        transaction: (read, options) => db.transaction(tx => read({
+          ...tx,
+          async one(sql, args) {
+            const row = await tx.one(sql, args)
+            if (sql.includes('COUNT(*)')) await db.query('UPDATE edu_school SET principal=2 WHERE id=?', [insertId])
+            return row
+          },
+        }), options),
+      }
+      const load = (db, id) => educationRoutes['v1/edu-school/principal']({
+        db, user:{ id }, query:{ sort:'-principal_id', search:'Transfer fixture', fields:'id' },
+        paginate:() => ({ limit:10, offset:0 }),
+      })
+      try {
+        assert.deepEqual(await load(transfer, 1), [{ id:insertId }])
+        assert.deepEqual(await load(db, 1), [])
+        assert.deepEqual(await load(db, 2), [{ id:insertId }])
+      } finally {
+        await db.query('DELETE FROM edu_school WHERE id=?', [insertId])
+      }
+    })
+
     await t.test('different students and teachers can enroll through independent routes concurrently', async () => {
       await db.query("INSERT INTO edu_class(id,name,created_at,updated_at) VALUES (1,'A',NOW(),NOW()),(2,'B',NOW(),NOW())")
       for (const [type, alternate] of [['student','edu-student/join'], ['teacher','edu-class/teacher']]) {
