@@ -106,7 +106,9 @@ test('single account creation respects the legacy username width without applyin
 
 test('management validates each stored identifier before persistence or username lookup', async () => {
   for (const [field, label] of [['username', '用户名'], ['email', '邮箱']]) {
-    for (const value of ['某𠮷', '\udc00', '字'.repeat(256)]) {
+    const values = ['某𠮷', '\udc00', '字'.repeat(256)]
+    if (field === 'email') values.push(false, [], {})
+    for (const value of values) {
       for (const command of field === 'username' ? [create] : [create, update]) {
         const { context, writes, status } = fixture()
         const ctx = context({ id: 1, username: 'student', [field]: value, nickname: 'pending',
@@ -121,6 +123,17 @@ test('management validates each stored identifier before persistence or username
         assert.deepEqual(writes, [])
       }
     }
+  }
+})
+
+test('person and batch commands reject implicit conversions before writing', async () => {
+  for (const nickname of [false, 42, [], { title: 'test' }]) {
+    const { context, writes } = fixture()
+    const route = 'v1/person/update'
+    await assert.rejects(userRoutes[route]({ ...context({ nickname }), route }), { status: 400, message: '用户资料无效' })
+    const result = await batch(context({ users: [{ username: 'member', password: 'Fixture-Only5', role: 'user', nickname }] }))
+    assert.equal(result.data.results[0].error, '昵称无效')
+    assert.deepEqual(writes, [])
   }
 })
 

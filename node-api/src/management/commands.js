@@ -5,7 +5,7 @@ import { deleteLockedAccount, deletionOptions } from '../identity/account-deleti
 import { AccountConflict, findUsername, writeAccountRow } from '../identity/account-conflict.js'
 import { replaceAccountRoles } from '../identity/role-assignment.js'
 import { targetRoles } from '../identity/role-queries.js'
-import { accountTextValidator } from '../identity/account-text.js'
+import { accountTextValidator, managedContacts, optionalAccountText } from '../identity/account-text.js'
 import { hashPassword, isId, now, randomKey } from '../identity/common.js'
 import { passwordErrors } from '../identity/password-policy.js'
 import { revokeUserSessions } from '../identity/auth.js'
@@ -14,7 +14,6 @@ import { addMemberships, matchesMemberships, organizationsExist, replaceMembersh
 import { managed } from './queries.js'
 import { highestLevel, matchesExpectedRoles, roleLevel, targetRestriction } from './role-policy.js'
 
-const optional = value => string(value).trim() || null
 const conflict = (ctx, field) => fail(ctx, 409, 4002, field === 'username' ? '用户名已存在' : '用户名或邮箱已存在')
 const weak = (ctx, errors) => fail(ctx, 400, 4003, '密码不符合要求', { errors })
 const missingOrganization = ctx => fail(ctx, 422, 4220, '存在无效的 organization_ids')
@@ -46,9 +45,9 @@ async function insertUser(db, fields, role, ids = []) {
   return { ...fields, id }
 }
 
-async function userFields(body) {
+async function userFields(body, contacts) {
   const time = now()
-  return { username: body.username, nickname: optional(body.nickname), email: optional(body.email), password_hash: await hashPassword(body.password),
+  return { username: body.username, ...contacts, password_hash: await hashPassword(body.password),
     auth_key: randomKey(), status: Number(body.status ?? 10), created_at: time, updated_at: time }
 }
 
@@ -58,15 +57,15 @@ export async function create(ctx) {
   if (!Array.isArray(ids)) return ids
   if (!string(body.username) || !string(body.password)) return invalid(ctx, '用户名和密码不能为空')
   if (!validStatus(body.status)) return invalid(ctx, '账号状态无效')
-  const errors = passwordErrors(body.password, { username: body.username, email: optional(body.email) })
+  const errors = passwordErrors(body.password, { username: body.username, email: optionalAccountText(body.email) })
   if (errors.length) return weak(ctx, errors)
   const accepts = accountTextValidator(db)
   if (!await accepts.username(body.username)) return invalid(ctx, '用户名无效')
   if (await findUsername(db, body.username)) return conflict(ctx, 'username')
   try {
-    if (!await accepts.nickname(optional(body.nickname))) return invalid(ctx, '昵称无效')
-    if (!await accepts.email(optional(body.email))) return invalid(ctx, '邮箱无效')
-    const fields = await userFields(body)
+    const contacts = await managedContacts(accepts, body)
+    if (contacts.error) return invalid(ctx, contacts.error)
+    const fields = await userFields(body, contacts.fields)
     return await actorWrite(ctx, 'v1/plugin-user/create-user', async ({ db:tx }) => {
       const row = await insertUser(tx, fields, 'user', ids)
       return { code: 0, data: await managed(tx, row, ['user']) }
@@ -83,7 +82,7 @@ const rankError = '不能分配高于自身的角色'
 
 async function createBatchRow(ctx, entry, username, { ids, level, accepts }) {
   if (!username || Array.from(username).length > 64) return { error:'用户名不能为空且不超过64字符' }
-  const errors = passwordErrors(entry.password, { username, email:optional(entry.email) })
+  const errors = passwordErrors(entry.password, { username, email:optionalAccountText(entry.email) })
   if (errors.length) return { error:errors.join('；') }
   if (!validStatus(entry.status)) return { error:'账号状态无效' }
   const { role } = entry
@@ -92,9 +91,9 @@ async function createBatchRow(ctx, entry, username, { ids, level, accepts }) {
   if (!await accepts.username(username)) return { error:'用户名无效' }
   if (await findUsername(ctx.db, username)) return { error:'用户名已存在' }
   try {
-    if (!await accepts.nickname(optional(entry.nickname))) return { error:'昵称无效' }
-    if (!await accepts.email(optional(entry.email))) return { error:'邮箱无效' }
-    const fields = await userFields({ ...entry, username })
+    const contacts = await managedContacts(accepts, entry)
+    if (contacts.error) return contacts
+    const fields = await userFields({ ...entry, username }, contacts.fields)
     return await actorWrite(ctx, 'v1/plugin-user/batch-create-users', ({ db, user }) => {
       if (roleLevel(role) > highestLevel(user.roles)) return { error:rankError }
       return insertUser(db, fields, role, ids)
@@ -136,18 +135,6 @@ export async function batch(ctx) {
 
 const editable = ['nickname', 'email', 'status']
 
-function profileChanges(body, current) {
-  const changes = {}
-  for (const key of editable) {
-    if (!Object.hasOwn(body, key)) continue
-    const value = key === 'status' ? Number(body.status) : optional(body[key])
-    if (value !== current[key]) changes[key] = value
-  }
-  // Verification belongs to the address that was verified, as in Identity.
-  if (Object.hasOwn(changes, 'email')) changes.email_verified_at = null
-  return changes
-}
-
 async function targetAccess(ctx, db, id, { preflight = false, assigning = false } = {}) {
   const roles = await targetRoles(db, id, { preflight })
   switch (targetRestriction(ctx.user.roles, roles.defined)) {
@@ -159,7 +146,7 @@ async function targetAccess(ctx, db, id, { preflight = false, assigning = false 
 
 // Use the same identifiers before hashing and again on the locked row.
 function passwordUpdateErrors(body, { username, email }) {
-  return passwordErrors(body.password, { username, email, newEmail:optional(body.email) })
+  return passwordErrors(body.password, { username, email, newEmail:optionalAccountText(body.email) })
 }
 
 export async function update(ctx) {
@@ -195,15 +182,16 @@ export async function update(ctx) {
       }
       if (!validStatus(body.status)) return invalid(ctx, '账号状态无效')
       const { id } = current
-      const changes = profileChanges(body, current)
       if (passwordHash) {
         const errors = passwordUpdateErrors(body, current)
         if (errors.length) return weak(ctx, errors)
-        changes.password_hash = passwordHash
       }
-      const accepts = accountTextValidator(tx)
-      if (!await accepts.nickname(changes.nickname)) return invalid(ctx, '昵称无效')
-      if (!await accepts.email(changes.email)) return invalid(ctx, '邮箱无效')
+      const contacts = await managedContacts(accountTextValidator(tx), body, current)
+      if (contacts.error) return invalid(ctx, contacts.error)
+      const changes = contacts.fields
+      if (passwordHash) changes.password_hash = passwordHash
+      if (Object.hasOwn(body, 'status') && Number(body.status) !== current.status) changes.status = Number(body.status)
+      if (Object.hasOwn(changes, 'email')) changes.email_verified_at = null
       if (Object.keys(changes).length) {
         changes.updated_at = now()
         await writeAccountRow(tx, { email:changes.email, id }, 'UPDATE user SET ? WHERE id=?', [changes, id])

@@ -182,6 +182,33 @@ test('an organization removed before the write rejects the entire profile change
   assert.deepEqual(writes, [])
 })
 
+test('reposting a trimmed legacy email leaves the original verified address untouched', async () => {
+  const email = '  learner@example.invalid '
+  for (const extra of [{}, { nickname: 'new' }]) {
+    const { run, writes } = fixture({ current:{ id:7, email, status:10 } })
+    const { status, data } = await run({ email:email.trim(), ...extra })
+    assert.equal(status, 200)
+    assert.equal(data.data.email, email)
+    const updates = writes.filter(([sql]) => sql.startsWith('UPDATE user SET'))
+    assert.equal(updates.length, Object.keys(extra).length)
+    for (const [, [fields]] of updates) {
+      assert.equal('email' in fields, false)
+      assert.equal('email_verified_at' in fields, false)
+    }
+  }
+})
+
+test('non-text contact fields cannot erase data or apply other account changes', async () => {
+  for (const field of ['email', 'nickname']) for (const bad of [false, 0, {}, [], ['name']]) {
+    const current = { id:7, email:'learner@example.invalid', nickname:'old', status:10 }
+    const { run, writes } = fixture({ current })
+    const { status, data } = await run({ [field]:bad, status:0 })
+    assert.equal(status, 400)
+    assert.deepEqual(data, { code:4001, message:field === 'email' ? '邮箱无效' : '昵称无效' })
+    assert.deepEqual(writes, [])
+  }
+})
+
 test('a changed or removed address loses its verification in the same update', async () => {
   const email = 'current@example.invalid'
   for (const [given, expected] of [[' new@example.invalid ', 'new@example.invalid'], [email.toUpperCase(), email.toUpperCase()], [' ', null], [null, null]]) {
