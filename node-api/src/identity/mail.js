@@ -2,13 +2,13 @@ import { randomInt } from 'node:crypto'
 import { createTransport } from 'nodemailer'
 import { phpJson } from '../format.js'
 import { codeTemplate } from './mail-template.js'
+import { validEmail } from './mail-address.js'
 import { localDate, now, secretMatches } from './common.js'
 import { revocationSecret, sharedWritePhase } from './provider.js'
 
 const application = 'XR UGC平台'
 const sender = ctx => ctx.env.MAILER_USERNAME || 'dev@bujiaban.com'
-export const validEmail = value => typeof value === 'string' && value.length <= 254 &&
-  /^[a-zA-Z0-9_+!#$%&'*=/^?{|}~-]+(?:\.[a-zA-Z0-9_+!#$%&'*=/^?{|}~-]+)*@(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/.test(value) && value.indexOf('@') <= 64
+export { validEmail }
 
 export function mailBody(code, { locale, i18n }, reset) {
   const defaults = {
