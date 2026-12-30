@@ -129,6 +129,28 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     assert.equal(JSON.parse(await run('db/upgrade',confirm)).installed,0)
     await db.query("INSERT INTO user (id,username) VALUES (1,'fixture_one'),(2,'fixture_two')")
     await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('user','1'),('admin','2')")
+    await t.test('a managed page cannot combine an old count with a concurrent rename', async () => {
+      const query = { search:'fixture_one' }
+      const reader = {
+        transaction: (work, options) => db.transaction(tx => work({
+          ...tx,
+          async one(sql, values) {
+            const row = await tx.one(sql, values)
+            // Write through a second pooled connection after the count.
+            await db.query("UPDATE user SET username='renamed' WHERE id=1")
+            return row
+          },
+        }), options),
+      }
+      try {
+        const page = await users({ db:reader, query })
+        assert.equal(page.pagination.total, 1)
+        assert.deepEqual(page.data.map(user => user.username), ['fixture_one'])
+        assert.equal((await users({ db, query })).pagination.total, 0)
+      } finally {
+        await db.query("UPDATE user SET username='fixture_one' WHERE id=1")
+      }
+    })
     assert.equal(await can({ db,user:{ id:1 } },'user-management.list-users'),false)
     assert.equal(await can({ db,user:{ id:2 } },'user-management.list-users'),true)
     assert.equal(await can({ db,user:{ id:1 } },'/v1/verse/create'),true)

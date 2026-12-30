@@ -1,4 +1,5 @@
 import { containsPattern } from '../sql-pattern.js'
+import { readSnapshot } from '../database.js'
 import { userOrder, userPage } from './user-list.js'
 import { isId, organizations, organizationsByUser, roleNames, rolesByUser } from '../identity/common.js'
 import { userDetail } from '../identity/route-policy.js'
@@ -28,8 +29,12 @@ async function managedPage(db, rows) {
   return rows.map(row => managedProfile(row, roles.get(String(row.id)), memberships.get(String(row.id))))
 }
 
-export async function users(ctx) {
-  const { db, query } = ctx
+export function users(ctx) {
+  return readSnapshot(ctx.db, db => readUsers(ctx, db))
+}
+
+async function readUsers(ctx, db) {
+  const { query } = ctx
   if (userDetail(query)) {
     const row = isId(query.id) && await db.one('SELECT * FROM user WHERE id=?', [query.id])
     return row ? { code: 0, data: await managed(db, row) } : missing(ctx)

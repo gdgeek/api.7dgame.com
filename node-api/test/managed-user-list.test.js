@@ -2,9 +2,41 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { users } from '../src/management/queries.js'
 
+function snapshot(read, options) {
+  assert.deepEqual(options, { isolation:'REPEATABLE READ', readOnly:true })
+  return read(this)
+}
+
+test('management pages and details read the account and its relations on the same connection', async () => {
+  for (const query of [{ page:1 }, { id:'7' }]) {
+    let snapshots = 0
+    const user = { id:7, username:'test', status:10, nickname:null, email:null }
+    const calls = []
+    const db = {
+      transaction(read, options) {
+        snapshots++
+        return snapshot.call({
+          async one(sql) { calls.push(sql); return query.id ? user : { n:1 } },
+          async query(sql) {
+            calls.push(sql)
+            return sql.includes('FROM user u') ? [user] : []
+          },
+        }, read, options)
+      },
+    }
+    const { data } = await users({ db, query })
+    assert.equal((query.id ? data : data[0]).id, 7)
+    assert.equal(snapshots, 1)
+    assert.equal(calls.length, query.id ? 3 : 4)
+    assert.ok(calls.some(sql => sql.includes('auth_assignment')))
+    assert.ok(calls.some(sql => sql.includes('user_organization')))
+  }
+})
+
 async function list(query, total = 47) {
   const calls = []
   const db = {
+    transaction:snapshot,
     async one(sql, values) {
       calls.push({ sql, values })
       return { n:String(total) }
@@ -52,6 +84,7 @@ test('a user page loads only public fields, roles and memberships in four querie
     const ids = Array.from({ length:count }, (_, i) => count - i)
     const calls = []
     const db = {
+      transaction:snapshot,
       async one(sql) { calls.push(sql); return { n:count } },
       async query(sql, values) {
         calls.push(sql)
@@ -86,7 +119,7 @@ test('a user page loads only public fields, roles and memberships in four querie
 })
 
 test('no related reads when users disappear after the count, and no partial response on failure', async () => {
-  const ctx = { db:{ one:async () => ({ n:1 }), query:async () => [] }, query:{} }
+  const ctx = { db:{ transaction:snapshot, one:async () => ({ n:1 }), query:async () => [] }, query:{} }
   assert.deepEqual(await users(ctx), { data:[], pagination:{ page:1, pageSize:20, total:1, totalPages:1 } })
   ctx.db.query = async sql => {
     if (sql.includes('FROM user u')) return [{ id:7, username:'one' }]
