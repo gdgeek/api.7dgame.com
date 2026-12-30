@@ -108,6 +108,16 @@ test('shared profile reads select the smallest id across duplicate rows without 
     db.prepare('INSERT INTO file(id,url) VALUES(?, ?)').run(id, 'avatar-' + id)
   }
   const before = db.prepare('SELECT * FROM user_info ORDER BY id').all()
+  db.exec('PRAGMA query_only=ON')
+  ctx.db.transaction = async (read, options) => {
+    assert.deepEqual(options, { isolation:'REPEATABLE READ', readOnly:true })
+    db.exec('BEGIN')
+    try {
+      return await read(ctx.db)
+    } finally {
+      db.exec('ROLLBACK')
+    }
+  }
   ctx.paginate = () => ({ limit: 10, offset: 0 })
   ctx.db.one = async (sql, args) => db.prepare(sql).get(...args)
   ctx.db.query = async (sql, args) => {

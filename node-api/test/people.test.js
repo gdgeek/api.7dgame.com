@@ -12,7 +12,7 @@ function directory(query = {}, { role = 'admin', count = 3, phase = 'access', fa
     headers: { host: '127.0.0.1:8081' }, socket: {}
   }
   const rows = Array.from({ length: count }, (_, index) => ({ id: count - index, username: 'name' + index }))
-  const db = {
+  const connection = {
     async one(sql, args) {
       validateBindings(sql, args)
       calls.push({ sql, args })
@@ -39,6 +39,12 @@ function directory(query = {}, { role = 'admin', count = 3, phase = 'access', fa
       }
       assert.match(sql, /FROM organization o/)
       return [{ user_id: 1, id: 12, name: 'org', title: 'Org' }]
+    }
+  }
+  const db = {
+    transaction(read, options) {
+      assert.deepEqual(options, { isolation:'REPEATABLE READ', readOnly:true })
+      return read(connection)
     }
   }
   const ctx = context(req, { setHeader(k, v) { headers[k] = v } }, { db, env: { IDENTITY_SHARED_WRITE_PHASE: phase } })
@@ -98,4 +104,30 @@ test('access is checked before querying people, and failed reads cannot yield a 
     assert.equal(calls.length, 0)
   }
   await assert.rejects(directory({ fields: 'avatar' }, { fail: true }).read, /avatar query failed/)
+})
+
+test('person detail reads roles only for the selected fields on the account snapshot', async () => {
+  const calls = []
+  const account = async () => {
+    calls.push('account')
+    return { id:7, username:'person', nickname:'name' }
+  }
+  const db = {
+    one:account,
+    transaction(read, options) {
+      assert.deepEqual(options, { isolation:'REPEATABLE READ', readOnly:true })
+      calls.push('snapshot')
+      return read({ one:account, async query() { calls.push('roles'); return [{ item_name:'user' }] } })
+    },
+  }
+  const view = fields => userRoutes['v1/person/view']({
+    db, query:{ fields }, params:{ id:'7' }, user:{ id:1, roles:['admin'] },
+  })
+  assert.deepEqual(await view('nickname'), { nickname:'name' })
+  assert.deepEqual(await view('id,unknown'), {})
+  assert.deepEqual(calls.splice(0), ['account','account'])
+  assert.deepEqual(await view('roles'), { roles:['user'] })
+  assert.deepEqual(calls.splice(0), ['snapshot','account','roles'])
+  assert.deepEqual(await view(), { nickname:'name', username:'person', roles:['user'] })
+  assert.deepEqual(calls, ['snapshot','account','roles'])
 })

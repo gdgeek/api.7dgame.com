@@ -1,4 +1,5 @@
 import { containsPattern } from '../sql-pattern.js'
+import { readSnapshot } from '../database.js'
 import { organizationsByUser, roleNames, rolesByUser } from './common.js'
 import { avatarsByUser } from './profile.js'
 
@@ -35,7 +36,11 @@ async function page(ctx) {
 const requestedFields = query => String(query.fields ?? '').split(',').filter(Boolean)
 const select = (fields, row) => fields.length ? Object.fromEntries(Object.entries(row).filter(([key]) => fields.includes(key))) : row
 
-export async function people(ctx) {
+export function people(ctx) {
+  return readSnapshot(ctx.db, db => directory({ ...ctx, db }))
+}
+
+async function directory(ctx) {
   const rows = await page(ctx)
   if (!rows.length) return []
   const ids = rows.map(row => row.id)
@@ -54,8 +59,15 @@ export async function people(ctx) {
   })
 }
 
-export async function person(ctx) {
-  const row = await ctx.db.one('SELECT nickname,username,id FROM user WHERE id=?', [ctx.params.id])
-  if (!row) return null
-  return select(requestedFields(ctx.query), { nickname: row.nickname, username: row.username, roles: await roleNames(ctx.db, row.id) })
+export function person(ctx) {
+  const fields = requestedFields(ctx.query)
+  const withRoles = !fields.length || fields.includes('roles')
+  const read = async db => {
+    const row = await db.one('SELECT nickname,username,id FROM user WHERE id=?', [ctx.params.id])
+    if (!row) return null
+    const result = { nickname:row.nickname, username:row.username }
+    if (withRoles) result.roles = await roleNames(db, row.id)
+    return select(fields, result)
+  }
+  return withRoles ? readSnapshot(ctx.db, read) : read(ctx.db)
 }
