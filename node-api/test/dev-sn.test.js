@@ -35,6 +35,41 @@ test('an explicit SN shutdown denies every profile before policy, account and cr
   assert.equal(blocked.mock.callCount(),0)
 })
 
+test('device pages and history use one snapshot after the policy and role check', async t => {
+  const env = { PLUGIN_ACCESS_CONFIG_BASE_URL:'https://policy.example.test' }
+  const data = { id:'sn-management', enabled:true, policy_version:1, access_scope:'root-only' }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ code:0, data }))
+  for (const action of ['index', 'accounts', 'view']) {
+    const calls = []
+    const db = {
+      async query() { calls.push('roles'); return [{ item_name:'root' }] },
+      transaction(read, options) {
+        calls.push('snapshot')
+        assert.deepEqual(options, { isolation:'REPEATABLE READ', readOnly:true })
+        return read({
+          async one(sql) {
+            calls.push('one')
+            return sql.includes('count(*)') ? { total:1 } : { id:3, user_id:4, enabled:1 }
+          },
+          async query(sql) {
+            calls.push('related')
+            if (action === 'view') {
+              assert.match(sql, /FROM audit_log .*ORDER BY id DESC LIMIT 100/)
+              return [{ id:2, context:'{"source":"test"}' }]
+            }
+            return [{ id:3, user_id:4, enabled:1 }]
+          },
+        })
+      },
+    }
+    const ctx = { env, db, header() {}, user:{ id:1, status:10 }, query:{}, params:{ id:'3' } }
+    const result = await routes['v1/plugin-sn/' + action](ctx)
+    assert.deepEqual(calls, ['roles', 'snapshot', 'one', 'related'])
+    if (action === 'view') assert.deepEqual(result.data.events, [{ id:2, context:{ source:'test' } }])
+    else assert.equal(result.data.total, result.data.items.length)
+  }
+})
+
 test('live SN scopes use only assigned roles, never a user-supplied role or a device credential', async t => {
   const scopes = {
     'root-only':['root'],
@@ -226,10 +261,13 @@ test('SN updates check access, then fields, then the record', async t => {
   ctx.user = { id:1, status:10 }
   await assert.rejects(update({}), { status:403 })
   role = 'root'
-  for (const body of [{}, { user_id:7 }, { enabled:1 }, { remark:42 }, { remark:'x'.repeat(501) }]) {
+  for (const body of [{}, { user_id:7 }, { enabled:1 }, { remark:42 }, { remark:'x'.repeat(501) },
+    { remark:'\uD800abc' }, { remark:'abc\uDC00' }]) {
     await assert.rejects(update(body), { status:400 })
   }
   assert.equal(db.transaction.mock.callCount(), 0)
   await assert.rejects(update({ enabled:false }), { status:404 })
   assert.equal(db.transaction.mock.callCount(), 1)
+  await assert.rejects(update({ remark:'  ' + '🙂'.repeat(500) + '  ' }), { status:404 })
+  assert.equal(db.transaction.mock.callCount(), 2)
 })

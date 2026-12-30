@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { Agent } from 'undici'
-import { containsPattern } from './sql-pattern.js'
+import { deviceHistory, devicePage, eligibleDeviceAccount, readDevice } from './device-directory.js'
 import { deviceAssignmentsAllowed, digest, secretMatches, roleNames, isId } from './identity/common.js'
 import { error } from './http.js'
 
@@ -124,21 +124,12 @@ export function reveal(env, { key_id, sn_hash, sn_ciphertext }) {
   } catch { error(503, 'SN decryption is unavailable.') }
 }
 
-const eligible = "u.status=10 AND NOT EXISTS (SELECT 1 FROM auth_assignment a WHERE a.user_id=u.id AND a.item_name IN ('root','admin','manager'))"
-const select = 'sn.id,sn.user_id,sn.original_user_id,sn.sn_tail,sn.enabled,sn.remark,sn.created_by,sn.created_at,sn.updated_at,sn.activated_at,sn.last_login_at,u.username,u.nickname,sn.device_uuid'
-const from = ' FROM device_sn sn LEFT JOIN user u ON u.id=sn.user_id '
-const serialize = row => {
-  const revoked = row.user_id === null
-  return { ...row, original_user_id: row.original_user_id ?? row.user_id, enabled: !revoked && !!row.enabled,
-    status: revoked ? 'revoked' : !row.enabled ? 'disabled' : row.activated_at ? 'active' : 'pending',
-    revocation_reason: revoked ? 'account_deleted' : null }
-}
 function positive(value, field) {
   if (!isId(value) || +value > 2147483647) error(400, field + ' must be a positive integer.')
   return +value
 }
 async function account(db, id) {
-  if (!await db.one('SELECT 1 FROM user u WHERE u.id=? AND ' + eligible + ' FOR UPDATE', [id]) ||
+  if (!await db.one('SELECT 1 FROM user u WHERE u.id=? AND ' + eligibleDeviceAccount + ' FOR UPDATE', [id]) ||
       !await deviceAssignmentsAllowed(db, id, { lock: true })) {
     error(400, 'Selected account is unavailable or not an eligible ordinary account.')
   }
@@ -148,48 +139,15 @@ async function listing({ db, query }, accounts) {
   const page = Math.min(1000000, positive(query.page ?? 1, 'page'))
   const size = Math.min(100, positive(query.page_size ?? 20, 'page_size'))
   if (query.q !== undefined && (typeof query.q !== 'string' || [...query.q].length > 255)) error(400, 'Invalid search query.')
-  const q = query.q?.trim()
-  const where = [accounts ? eligible : '1']
-  const params = []
-  if (q) {
-    const fields = accounts ? ['u.username', 'u.nickname'] : ['sn.sn_tail','u.username','u.nickname','sn.device_uuid']
-    where.push('(' + fields.map(f => f + ' LIKE ?').join(' OR ') + ')')
-    params.push(...Array(fields.length).fill(containsPattern(q)))
-  }
-  if (!accounts && query.user_id) {
-    where.push('COALESCE(sn.user_id,sn.original_user_id)=?')
-    params.push(positive(query.user_id, 'user_id'))
-  }
-  if (!accounts && query.status) {
-    const filters = {
-      revoked:'sn.user_id IS NULL', disabled:'sn.user_id IS NOT NULL AND sn.enabled=0',
-      pending:'sn.user_id IS NOT NULL AND sn.enabled=1 AND sn.activated_at IS NULL',
-      active:'sn.user_id IS NOT NULL AND sn.enabled=1 AND sn.activated_at IS NOT NULL',
-    }
-    if (!Object.hasOwn(filters, query.status)) error(400, 'Invalid SN status.')
-    where.push(filters[query.status])
-  }
-  const sql = (accounts ? ' FROM user u ' : from) + 'WHERE ' + where.join(' AND ')
-  const { total } = await db.one('SELECT count(*) total' + sql, params)
-  const rows = await db.query('SELECT ' + (accounts ? 'u.id,u.username,u.nickname' : select) + sql +
-    ' ORDER BY ' + (accounts ? 'u.id' : 'sn.id DESC') + ' LIMIT ? OFFSET ?', [...params, size, (page - 1) * size])
-  return { items: accounts ? rows : rows.map(serialize), total: +total, page, page_size: size }
-}
-async function view(db, id, events = false) {
-  const row = await db.one('SELECT ' + select + from + 'WHERE sn.id=?', [id])
-  if (!row) error(404, 'SN not found.')
-  const result = serialize(row)
-  if (events) {
-    const records = await db.query("SELECT id,event_type,action,user_id,created_at,context FROM audit_log WHERE resource=? AND event_type='device_sn' ORDER BY id DESC LIMIT 100", ['device_sn/' + id])
-    result.events = records.map(e => ({ ...e, context: JSON.parse(e.context) }))
-  }
-  return result
+  const userId = !accounts && query.user_id ? positive(query.user_id, 'user_id') : undefined
+  return devicePage(db, { accounts, page, size, q:query.q?.trim(), userId, status:query.status })
 }
 
 function remark(value) {
-  if (typeof value !== 'string') error(400, 'Remark must be a string.')
-  if ([...value.trim()].length > 500) error(400, 'Remark must be at most 500 characters.')
-  return value.trim()
+  if (typeof value !== 'string' || !value.isWellFormed()) error(400, 'Remark must be a string.')
+  const note = value.trim()
+  if (note.length > 1000 || [...note].length > 500) error(400, 'Remark must be at most 500 characters.')
+  return note
 }
 
 async function manage(ctx, action) {
@@ -201,7 +159,7 @@ async function manage(ctx, action) {
   if (action === 'access') return permission
   if (!permission.allowed) error(403, 'SN management access is not allowed.')
   if (action === 'index' || action === 'accounts') return listing(ctx, action === 'accounts')
-  if (action === 'view') return view(ctx.db, positive(params.id,'id'), true)
+  if (action === 'view') return deviceHistory(ctx.db, positive(params.id,'id'))
   if (!body || typeof body !== 'object' || Array.isArray(body)) error(400, 'A JSON object is required.')
   const fields = Object.keys(body)
   if (action === 'update') {
@@ -228,7 +186,7 @@ async function manage(ctx, action) {
         const {insertId} = await db.query('INSERT INTO device_sn SET ?,created_at=UTC_TIMESTAMP(),updated_at=UTC_TIMESTAMP()',
           [{...credential,user_id:uid,original_user_id:uid,enabled:1,created_by:user.id,remark:note}])
         await audit(insertId, 'generate')
-        items.push({ ...await view(db, insertId), sn })
+        items.push({ ...await readDevice(db, insertId), sn })
       }
       ctx.status(201)
       return { items }
@@ -245,12 +203,12 @@ async function manage(ctx, action) {
         if (body.enabled) await account(db, row.user_id)
         await db.query('UPDATE device_sn SET ?,updated_at=UTC_TIMESTAMP() WHERE id=?',[body,id])
         await audit(id, 'enabled' in body ? body.enabled ? 'enable' : 'disable' : 'update', { fields })
-        return view(db, id)
+        return readDevice(db, id)
       }
       const sn = reveal(env, row)
       await audit(id, action)
       if (action === 'reveal') return { id, sn }
-      items.push({ ...await view(db,id), sn })
+      items.push({ ...await readDevice(db,id), sn })
     }
     return { items }
   })
