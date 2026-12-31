@@ -21,6 +21,7 @@ import { users } from '../src/management/queries.js'
 import { batch, changeRole, create, remove, update } from '../src/management/commands.js'
 import { runConsole } from '../src/console/index.js'
 import { databasePlan } from '../src/console/schema.js'
+import { exerciseSpaces } from './fixtures/experience-spaces.js'
 
 test('bundled SQL only creates ordered main-database tables and seeds RBAC definitions', async () => {
   const plan = await databasePlan()
@@ -39,7 +40,8 @@ test('bundled SQL only creates ordered main-database tables and seeds RBAC defin
       assert.doesNotMatch(seed, /auth_assignment|password_hash|@[^\s']+\.[a-z]+[\s']/i)
     }
   }
-  for (const name of ['user','organization','user_organization','device_sn','resource_subtitle','migration','domain']) assert.ok(names.has(name))
+  for (const name of ['user','organization','user_organization','device_sn','resource_subtitle','migration','domain',
+    'experience_space','experience_space_version']) assert.ok(names.has(name))
   assert.ok(!names.has('plugins'))
 })
 
@@ -123,7 +125,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
   const confirm = '--confirm=' + env.MYSQL_DB
   try {
     assert.equal(JSON.parse(await run('db/status')).status,'empty')
-    assert.equal(JSON.parse(await run('db/init',confirm)).installed,2)
+    assert.equal(JSON.parse(await run('db/init',confirm)).installed,3)
     assert.equal(JSON.parse(await run('db/verify')).verified,true)
     for (const table of ['user','auth_assignment','user_info']) assert.equal((await db.one('SELECT COUNT(*) n FROM '+table)).n,0)
     await assert.rejects(run('db/init',confirm),/empty database/)
@@ -162,11 +164,17 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     assert.match(await run('task51-migrate/up','1'),/APPLIED_EXACT_ONE/)
     assert.match(await run('task51-migrate/plan'),/ALREADY_APPLIED/)
     // Reconstruct the previous version in this disposable, isolated schema.
+    await db.query("DELETE FROM migration WHERE version LIKE 'node:002-%'")
+    await assert.rejects(run('db/upgrade',confirm),{ code:'ER_TABLE_EXISTS_ERROR' })
+    await db.query('DROP TABLE experience_space_version,experience_space')
+    await db.query("DELETE FROM auth_item WHERE name LIKE '@restful/v1/experience-space/%'")
     await db.query("DELETE FROM migration WHERE version LIKE 'node:001-%'")
     await assert.rejects(run('db/upgrade',confirm),{ code:'ER_TABLE_EXISTS_ERROR' })
     await db.query('DROP TABLE resource_subtitle')
     assert.equal(JSON.parse(await run('db/status')).status,'pending')
-    assert.equal(JSON.parse(await run('db/upgrade',confirm)).installed,1)
+    assert.equal(JSON.parse(await run('db/upgrade',confirm)).installed,2)
+    assert.equal(JSON.parse(await run('db/verify')).verified,true)
+    assert.equal(await can({ db,user:{ id:1 } },'/v1/experience-space/publish'),true)
     assert.equal((await db.one('SELECT COUNT(*) n FROM user')).n,2)
     await t.test('cleanup and direct deletion preserve all live file references, including profiles and other owners', async () => {
       const rollback = new Error('discard file fixtures')
@@ -982,6 +990,8 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       }
     })
 
+    await t.test('experience space HTTP lifecycle, permissions, calibration and concurrent writes',
+      t => exerciseSpaces(t, db, directory))
     await t.test('incomplete role configuration rolls back the failed account only', async () => {
       const role = 'manager'
       await db.query("INSERT INTO user (id,username) VALUES (3,'operator')")

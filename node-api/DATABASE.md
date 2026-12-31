@@ -19,7 +19,7 @@ node src/console/index.js db/verify
 
 - `db/baseline.sql` 以平台 `driver/db-schema.sql` 主库段为起点，按外键顺序建表。去掉旧自增水位、跨库语句和插件配置，补齐组织、用户组织关系、设备 SN 撤销保留、快照空间字段以及主 API 仍会读的空域名表。
 - `db/roles.sql` 从旧种子的授权关系中筛选仍在用的规则和路由，补齐用户管理、组织与 SN 权限，仅写入规则、角色及权限定义和继承关系。保留 Node 与 Identity 识别的对象规则类标识。仅 root 有全局路由通配，命名权限单独授予。不会创建用户、指定首个用户为管理员、写入任何账号授权、生成密码或导入历史迁移记录。首次管理员应经受控的账号开通与授权流程建立。
-- 建库命令调用原有 WebMCP 的 P1、P2 和 authoring 三项迁移，并应用 `db/001-resource-subtitle.sql`。当前完整初始化共 72 张表，不含 Task51。不要单独导入文件或再运行旧的 SQL dump。
+- 建库命令调用原有 WebMCP 的 P1、P2 和 authoring 三项迁移，并应用 `001-resource-subtitle` 和 `002-experience-space`。当前完整初始化共 74 张表，不含 Task51。不要单独导入文件或再运行旧的 SQL dump。
 
 ## 升级和异常处理
 
@@ -35,7 +35,15 @@ node src/console/index.js db/verify
 
 MySQL 的 DDL 会独立提交。写命令只创建新表，不覆盖已有同名对象。中断后可能已部分落表。检查现场并从备份恢复，或在另一个空库重试。程序不自动清理、补写失败版本或回退数据。
 
-每步验证通过才会在 `migration` 中记录以 `node:` 开头的版本与 SQL 校验和。已发布 SQL 保持不变。当前通用升级只接受新增表，在 `src/console/schema.js` 的 `upgrades` 末尾按递增序号登记单独 SQL 文件，并同步调整镜像白名单与测试。改列、数据回填和角色策略变更需要专项评审。
+每步验证通过才会在 `migration` 中记录以 `node:` 开头的版本与 SQL 校验和。已发布 SQL 保持不变。通用升级接受新增表和配套的 RBAC 定义，在 `src/console/schema.js` 的 `upgrades` 末尾按递增序号登记 SQL 文件，并同步调整镜像白名单与测试。改列、数据回填和角色策略变更需要专项评审。
+
+## 文旅空间
+
+`002-experience-space` 包含 [两张业务表](db/002-experience-space.sql) 和 [13 项作者权限](db/002-experience-space-roles.sql)。权限随「基础操作」继承，不新增账号或用户角色。发布记录随空间删除，空间随所属用户删除。原有扫描包表 `space` 和场景绑定表 `verse_space` 保持不变。
+
+- 从 Node 001 升级时，先确认 `db/status` 显示 `pending`，核对两张表和同名权限均不存在。备份并在副本演练后执行上面的 `db/upgrade` 和 `db/verify`。迁移账号需能向 `auth_item` 与 `auth_item_child` 写入定义。普通服务账号无需这些额外权限。
+- 对 `unmanaged` 共享库，先核对 `user.id`、InnoDB 外键、基础操作授权和旧 Yii 两次空间迁移的落库状态。已有完整表和权限时直接复用。缺失时仅在副本上评审上述两份增量 SQL，按实际差异单独安排变更。只有第一版草稿表的库还需专项补列，不能直接重放建表 SQL。不要执行 `db/init` 或手填 Node 版本号。
+- `npm run preflight` 在缺表时报告 `EXPERIENCE_SPACE_SCHEMA`。上线验收见[空间 API](../docs/experience-space.md)。应用回退保留业务表、历史和授权记录。回退前的 Node 版本无法识别 002 记录，不要用旧版 CLI 继续升级或删除迁移记录。
 
 ## 昵称列专项检查和转换
 

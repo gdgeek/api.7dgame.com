@@ -7,6 +7,8 @@ import { request, iamSecret } from './identity/provider.js'
 export const authorize = createAuthorizer({ request, iamSecret })
 
 const open = new Set(['health/index', 'storage/file', 'swagger/index', 'swagger/json-schema', 'v1/domain/info',
+  // Only the device endpoint authenticates with its own space-scoped credential.
+  'v1/experience-space/runtime',
   'v1/system/deployment', 'v1/phototype/by-type', 'v1/token/index',
   // These retired guest handlers only return the mini-program registration notice.
   'v1/plugin-user/check-invitation', 'v1/plugin-user/register-send-code', 'v1/plugin-user/register',

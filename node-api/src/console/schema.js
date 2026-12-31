@@ -11,7 +11,7 @@ import { accountDeletionPlan } from './account-deletion.js'
 // Explicit ordering, no filesystem glob and no automatic discovery of scripts.
 // A node: record in migration is proof of installation, not an instruction
 // to run any of the old migrations. Keep specialist CLIs independent.
-const upgrades = ['001-resource-subtitle']
+const upgrades = [['001-resource-subtitle'], ['002-experience-space', '002-experience-space-roles']]
 const web = ['p1', 'p2', 'authoring']
 const roles = ['root', 'admin', 'manager', 'user', 'developer']
 const requiredLinks = [['root', '/*'], ['user', '基础操作'],
@@ -48,7 +48,7 @@ function step(name, sql, seed = '') {
 export async function databasePlan() {
   return [
     step('000-baseline', await source('baseline'), await source('roles')),
-    ...await Promise.all(upgrades.map(async name => step(name, await source(name)))),
+    ...await Promise.all(upgrades.map(async ([name, seed]) => step(name, await source(name), seed ? await source(seed) : ''))),
   ]
 }
 
@@ -102,6 +102,14 @@ async function verify(ctx, applied) {
     if (!await db.one('SELECT 1 FROM auth_item_child WHERE parent=? AND child=?', pair)) throw new Error('Incomplete baseline RBAC.')
   }
   if (await unsupportedRules(db, Object.values(routes))) throw new Error('Unsupported active RBAC rule.')
+  if (applied.some(item => item.name === '002-experience-space')) {
+    const permissions = Object.values(routes)
+      .filter(route => route.startsWith('v1/experience-space/') && !/\/(options|runtime)$/.test(route))
+      .map(route => '@restful/' + route)
+    const grants = await db.query(`SELECT i.name FROM auth_item i JOIN auth_item_child c ON c.child=i.name
+      WHERE c.parent='基础操作' AND i.type=2 AND i.name IN (?)`, [permissions])
+    if (grants.length !== permissions.length) throw new Error('Incomplete experience space permissions.')
+  }
   for (const kind of web) {
     if (!(await webMigration(ctx, kind, 'plan')).endsWith('=ALREADY_APPLIED')) throw new Error('Missing WebMCP migration ' + kind)
   }
@@ -116,10 +124,12 @@ async function apply(ctx, item, previous) {
   // Plain CREATE claims a new table. If another process wins the race or
   // DDL failed halfway, stop without dropping or adopting any object.
   for (const sql of item.ddl) await db.query(sql)
-  if (!previous.length) {
+  if (item.seeds.length) {
     await db.transaction(async tx => {
       for (const sql of item.seeds) await tx.query(sql)
     })
+  }
+  if (!previous.length) {
     for (const kind of web) await webMigration(ctx, kind, 'up')
   }
   await verify(ctx, [...previous, item])

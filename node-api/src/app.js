@@ -6,12 +6,13 @@ import { context, clearCors, cors, HttpError, readBody, respond, rules } from '.
 import { guard } from './access.js'
 import { routes as identity } from './identity/index.js'
 import { routes as scenes } from './scenes/index.js'
+import { routes as experienceSpaces } from './experience-spaces/index.js'
 import { routes as assets } from './assets/index.js'
 import { routes as devices } from './devices.js'
 import { routes as organizations } from './organizations.js'
 import { routes as platform, staticFile } from './platform.js'
 
-export const routes = { ...education, ...management, ...platform, ...identity, ...scenes, ...assets, ...devices, ...organizations }
+export const routes = { ...education, ...management, ...platform, ...identity, ...scenes, ...experienceSpaces, ...assets, ...devices, ...organizations }
 
 function rejectControlPlane(ctx) {
   const { env, path, rawPath } = ctx
@@ -51,6 +52,13 @@ async function dispatch(ctx) {
   }
   if (rejectControlPlane(ctx)) return
   cors(ctx)
+  if (route?.startsWith('v1/experience-space/')) {
+    ctx.header('Cache-Control', 'private, no-store')
+    if (req.method === 'OPTIONS') {
+      ctx.status(204)
+      return
+    }
+  }
   if (req.method === 'OPTIONS' && req.headers['access-control-request-method']) {
     ctx.header('Content-Type', 'text/html; charset=UTF-8')
     return
@@ -89,7 +97,7 @@ async function dispatch(ctx) {
     ctx.header('Allow','GET')
     ctx.error(405,'Method Not Allowed. This URL can only handle the following request methods: GET.')
   }
-  if (/^v1\/(organization|plugin-user|plugin-ar-slam-localization)\//.test(route)) ctx.format = 'json'
+  if (/^v1\/(organization|plugin-user|plugin-ar-slam-localization|experience-space)\//.test(route)) ctx.format = 'json'
   return routes[route](ctx)
 }
 

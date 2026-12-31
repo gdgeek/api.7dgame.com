@@ -25,5 +25,7 @@
 !node-api/db/baseline.sql
 !node-api/db/roles.sql
 !node-api/db/001-resource-subtitle.sql
+!node-api/db/002-experience-space.sql
+!node-api/db/002-experience-space-roles.sql
 
 !node-api/db/optional-mini-dev-binding.sql

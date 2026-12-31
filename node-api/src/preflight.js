@@ -52,6 +52,7 @@ export async function preflight(ctx) {
       if (['auth_rule','auth_item','auth_item_child'].every(name=>available.has(name)) &&
           await unsupportedRules(db,rules.map(r=>r.route))) failures.push('RBAC_RULE_UNSUPPORTED')
       if (!available.has('domain')) warnings.push('domain/info')
+      if (!available.has('experience_space') || !available.has('experience_space_version')) warnings.push('EXPERIENCE_SPACE_SCHEMA')
       if (!available.has('device_sn') || !available.has('audit_log') || !devicesConfigured(env)) warnings.push('SN_MANAGEMENT')
       await checkStorage(ctx)
       await db.query('WITH RECURSIVE probe(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM probe WHERE n<2) SELECT n FROM probe')

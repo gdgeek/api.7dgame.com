@@ -49,7 +49,8 @@ export function cors({ req, env, header, route }) {
     header('Access-Control-Allow-Methods', methods.join(', '))
     header('Access-Control-Max-Age', '86400')
     const requested = (req.headers['access-control-request-headers'] || '').split(/[\s,]+/)
-      .filter(name => allowedHeaders.includes(name.toLowerCase()))
+      .filter(name => allowedHeaders.includes(name.toLowerCase()) ||
+        (route === 'v1/experience-space/options' && name.toLowerCase() === 'x-space-token'))
     if (requested.length) header('Access-Control-Allow-Headers', requested.join(', '))
   }
   header('Access-Control-Allow-Origin', value)
