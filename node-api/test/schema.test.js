@@ -10,6 +10,7 @@ import { connect } from '../src/database.js'
 import { can } from '../src/identity/rbac.js'
 import { campusRoutes } from '../src/assets/campus.js'
 import { crudRoutes } from '../src/assets/crud.js'
+import { subtitleRoutes } from '../src/assets/subtitles.js'
 import { registeredUpload } from '../src/assets/upload-registration.js'
 import { lifecycleRoutes } from '../src/identity/lifecycle.js'
 import { userRoutes } from '../src/identity/users.js'
@@ -265,6 +266,55 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
       assert.deepEqual(await db.one('SELECT points FROM user_info WHERE avatar_id=90'), { points:125 })
       await db.query('DELETE FROM user_info WHERE avatar_id=90')
       await db.query('DELETE FROM file WHERE id=90')
+    })
+
+    await t.test('subtitle deletion serializes with binding and preserves the snapshot file', async () => {
+      const ctx = { db, user:{ id:2, status:10 }, error, header() {},
+        env:{ ENABLE_DEV_SUBTITLE_RESOURCES:'1', FILE_STORAGE_DRIVER:'local' } }
+      const remove = (id = 81, fileId = '71') => subtitleRoutes['v1/subtitle/delete']({
+        ...ctx, params:{ id }, query:{ fileId },
+      })
+      const bind = (target, previous) => subtitleRoutes['v1/subtitle/set-binding']({
+        ...ctx, params:{ id:82 }, body:{ subtitleResourceId:target, previousSubtitleResourceId:previous },
+      })
+      const link = () => db.one('SELECT subtitle_resource_id FROM resource_subtitle WHERE media_resource_id=82')
+      const snapshot = JSON.stringify([{ id:81, type:'subtitle', file:{ id:71 } }])
+      await db.query("INSERT INTO file(id,user_id,md5) VALUES (71,2,'subtitle'),(72,2,'video'),(73,1,'other')")
+      await db.query(`INSERT INTO resource(id,author_id,name,type,file_id) VALUES
+        (81,2,'caption','subtitle',71),(82,2,'movie','video',72),(83,1,'other','subtitle',73)`)
+      await db.query("INSERT INTO verse(id,name,author_id) VALUES(81,'published',2)")
+      await db.query('INSERT INTO snapshot(verse_id,resources) VALUES (81,?)', [snapshot])
+      try {
+        await assert.rejects(remove(82,'72'), { status:404 })
+        await assert.rejects(remove(83,'73'), { status:404 })
+        await assert.rejects(remove(81,'70'), { status:409 })
+        await bind(81,null)
+        await assert.rejects(remove(), { status:409, message:/先解除/ })
+        assert.deepEqual(await link(), { subtitle_resource_id:81 })
+        await bind(null,81)
+
+        // Either transaction may acquire the owner's lock first. Both must
+        // never succeed, since the FK would silently cascade the new link.
+        const [binding, deletion] = await Promise.allSettled([bind(81,null), remove()])
+        if (binding.status === 'fulfilled') {
+          assert.equal(deletion.reason?.status, 409)
+          assert.deepEqual(await link(), { subtitle_resource_id:81 })
+          await bind(null,81)
+          assert.deepEqual(await remove(), { id:81 })
+        } else {
+          assert.equal(binding.reason.status, 404)
+          assert.deepEqual(deletion.value, { id:81 })
+        }
+        await assert.rejects(remove(), { status:404 })
+        assert.equal(await link(), null)
+        assert.deepEqual(await db.one('SELECT id FROM file WHERE id=71'), { id:71 })
+        const saved = await db.one('SELECT resources FROM snapshot WHERE verse_id=81')
+        assert.deepEqual(JSON.parse(saved.resources), JSON.parse(snapshot))
+      } finally {
+        await db.query('DELETE FROM verse WHERE id=81')
+        await db.query('DELETE FROM resource WHERE id IN (81,82,83)')
+        await db.query('DELETE FROM file WHERE id IN (71,72,73)')
+      }
     })
 
     await t.test('upload registration checks every candidate without crossing owners or collating filenames', async () => {

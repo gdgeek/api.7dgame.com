@@ -5,7 +5,9 @@ import { mkdir, mkdtemp, writeFile, readFile, readdir, rm, symlink } from 'node:
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import AdmZip from 'adm-zip'
-import { error } from '../src/http.js'
+import { error, match } from '../src/http.js'
+import { guard } from '../src/access.js'
+import api from '../src/openapi.json' with { type: 'json' }
 import { routes } from '../src/assets/index.js'
 import { fillFileAttributes } from '../src/assets/crud.js'
 import { compactData, file, resource } from '../src/assets/models.js'
@@ -25,6 +27,76 @@ async function scratch(t) {
   t.after(() => rm(dir, { recursive: true, force: true }))
   return dir
 }
+
+test('subtitle deletion requires a signed-in subtitle manager and a positive file version', async () => {
+  const path = '/v1/subtitles/19'
+  const { route, params } = match('DELETE', path)
+  assert.equal(route, 'v1/subtitle/delete')
+  assert.equal(match('OPTIONS', path).route, 'v1/subtitle/options')
+  assert.equal(match('DELETE', '/v1/subtitles'), undefined)
+  const op = api.paths['/v1/subtitles/{id}'].delete
+  assert.deepEqual(op.security, [{ Bearer:[] }])
+  assert.ok(op.parameters.some(p => p.in === 'query' && p.name === 'fileId' && p.required))
+  const remove = routes[route]
+  const ctx = context({ route, params, query:{ fileId:'7' }, req:{ method:'DELETE', headers:{} } })
+  await assert.rejects(guard({ ...ctx, user:null }), { status:401 })
+  await assert.rejects(remove({ ...ctx, env:{} }), { status:403 })
+  await assert.rejects(remove({ ...ctx, authContext:{ auth_method:'device_sn' } }), { status:403 })
+  await assert.rejects(remove({ ...ctx, db:{ one:async () => null } }), { status:403 })
+  ctx.db = {
+    one:async () => ({ role:'admin' }),
+    transaction:work => work({ one:async sql => {
+      assert.match(sql, /FROM user WHERE id=\? FOR UPDATE/)
+      return { status:10 }
+    } }),
+  }
+  for (const fileId of [undefined, null, '', '0', '-1', '1.0', '1e2', ' 7', '9007199254740993', ['7'], {}]) {
+    await assert.rejects(remove({ ...ctx, query:{ fileId } }), { status:422 })
+  }
+})
+
+test('subtitle deletion locks the owned version and refuses to cascade any media binding', async () => {
+  const row = { id:19, file_id:7, author_id:7, type:'subtitle' }
+  let bound = true, deletes = 0
+  const tx = {
+    async one(sql, args) {
+      if (sql.includes('FROM user WHERE')) return { status:10 }
+      assert.match(sql, / FOR UPDATE$/)
+      if (sql.includes('FROM resource_subtitle')) {
+        assert.match(sql, /WHERE subtitle_resource_id=\?/)
+        assert.deepEqual(args, [19])
+        return bound ? { media_resource_id:1 } : null
+      }
+      assert.match(sql, /FROM resource WHERE type='subtitle' AND author_id=\? AND id=\?/)
+      assert.deepEqual(args, [7,'19'])
+      return deletes ? null : row
+    },
+    async query(sql, args) {
+      assert.equal(sql, 'DELETE FROM resource WHERE id=?')
+      assert.deepEqual(args, [19])
+      deletes++
+      return { affectedRows:1 }
+    },
+  }
+  const ctx = context({ params:{ id:'19' }, query:{ fileId:'7' },
+    db:{ one:async () => ({ role:'admin' }), transaction:work => work(tx) } })
+  const remove = routes['v1/subtitle/delete']
+  await assert.rejects(remove({ ...ctx, query:{ fileId:'6' } }), { status:409, message:/版本/ })
+  await assert.rejects(remove(ctx), { status:409, message:/先解除/ })
+  assert.equal(deletes, 0)
+  bound = false
+  assert.deepEqual(await remove(ctx), { id:19 })
+  await assert.rejects(remove(ctx), { status:404 })
+  assert.equal(deletes, 1)
+})
+
+test('generic resource writes cannot delete a subtitle or turn it into ordinary media', async () => {
+  const db = { transaction:work => work(db), one:async () => ({ id:19, author_id:7, type:'subtitle' }) }
+  for (const route of ['v1/resource/delete','v1/resource/update']) {
+    const ctx = context({ route, db, params:{ id:'19' }, body:{ type:'audio' } })
+    await assert.rejects(routes[route](ctx), { status:403, message:/字幕资源接口/ })
+  }
+})
 
 test('direct deletion checks file access before reporting a live reference', async () => {
   const row = { id: 19, user_id: 8, key: 'poster.jpg' }

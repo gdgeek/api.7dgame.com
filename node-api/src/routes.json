@@ -30,6 +30,7 @@
     "OPTIONS v1/subtitles/prepare": "v1/subtitle/options",
     "GET v1/subtitles/<id:\\d+>": "v1/subtitle/view",
     "PUT v1/subtitles/<id:\\d+>": "v1/subtitle/update",
+    "DELETE v1/subtitles/<id:\\d+>": "v1/subtitle/delete",
     "OPTIONS v1/subtitles": "v1/subtitle/options",
     "OPTIONS v1/subtitles/<id:\\d+>": "v1/subtitle/options",
     "GET v1/resources/<id:\\d+>/subtitle": "v1/subtitle/binding",

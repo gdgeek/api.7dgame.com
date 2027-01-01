@@ -132,8 +132,9 @@ const summary = row => ({
   createdAt: row.created_at, info: decoded(row.info, 2)
 })
 
-async function owned(ctx, id) {
-  const row = await ctx.db.one("SELECT * FROM resource WHERE type='subtitle' AND author_id=? AND id=?", [ctx.user.id, id])
+async function owned(ctx, id, lock = false) {
+  const sql = "SELECT * FROM resource WHERE type='subtitle' AND author_id=? AND id=?"
+  const row = await ctx.db.one(sql + (lock ? ' FOR UPDATE' : ''), [ctx.user.id, id])
   if (!row) ctx.error(404, '字幕资源不存在。')
   return row
 }
@@ -198,6 +199,23 @@ async function save(ctx, id) {
   return { ...summary(await owned(ctx, id)), cues }
 }
 
+async function remove(ctx) {
+  const { db, query: { fileId } } = ctx
+  if (typeof fileId !== 'string' || !/^[1-9]\d*$/.test(fileId) || !Number.isSafeInteger(Number(fileId))) {
+    ctx.error(422, 'fileId 必须是正整数。')
+  }
+  // Lock the FK parent before checking for links. A concurrent bind must
+  // either be visible to this locking read or wait for deletion to finish.
+  const row = await owned(ctx, ctx.params.id, true)
+  if (Number(fileId) !== Number(row.file_id)) ctx.error(409, '字幕版本已更新，请刷新后再删除。')
+  if (await db.one('SELECT 1 FROM resource_subtitle WHERE subtitle_resource_id=? LIMIT 1 FOR UPDATE', [row.id])) {
+    ctx.error(409, '字幕仍绑定音频或视频，请先解除所有绑定再删除。')
+  }
+  // Published snapshots can still refer to the file after unbinding.
+  await db.query('DELETE FROM resource WHERE id=?', [row.id])
+  return { id: Number(row.id) }
+}
+
 async function binding(ctx, action) {
   const { db, params: { id }, user } = ctx
   const sql = "SELECT id FROM resource WHERE id=? AND author_id=? AND type IN ('audio','video')"
@@ -213,7 +231,7 @@ async function binding(ctx, action) {
     await db.query('DELETE FROM resource_subtitle WHERE media_resource_id=?', [id])
     return { subtitle: null }
   }
-  const asset = action === 'upload-bound' ? await save(ctx, null) : await owned(ctx, target)
+  const asset = action === 'upload-bound' ? await save(ctx, null) : await owned(ctx, target, true)
   await db.query('INSERT INTO resource_subtitle (media_resource_id,subtitle_resource_id) VALUES (?,?) ON DUPLICATE KEY UPDATE subtitle_resource_id=?',
     [id, asset.id, asset.id])
   return { subtitle: { id: asset.id, name: asset.name } }
@@ -221,7 +239,7 @@ async function binding(ctx, action) {
 
 const actions = {
   prepare: ctx => ({ json: subtitleJson(parseSrt(ctx, ctx.body.srt)), directory: 'subtitles/' + ctx.user.id }),
-  index: listing, view, create: ctx => save(ctx, null), update: ctx => save(ctx, ctx.params.id),
+  index: listing, view, create: ctx => save(ctx, null), update: ctx => save(ctx, ctx.params.id), delete: remove,
   binding, 'set-binding': binding, 'upload-bound': binding
 }
 
