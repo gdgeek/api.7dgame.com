@@ -7,6 +7,7 @@ import { webMigration } from './webmcp.js'
 import { nicknameMigration } from './nickname.js'
 import { fileReferenceMigration } from './file-references.js'
 import { accountDeletionPlan } from './account-deletion.js'
+import { devRbacMigration } from './dev-rbac.js'
 
 // Explicit ordering, no filesystem glob and no automatic discovery of scripts.
 // A node: record in migration is proof of installation, not an instruction
@@ -138,7 +139,7 @@ async function apply(ctx, item, previous) {
 
 export async function schemaCommand(ctx, command, args) {
   const target = ctx.env.MYSQL_DB || ctx.env.MYSQL_DATABASE
-  const special = /^db\/(nickname|file-references)\/(plan|verify|up)$/.exec(command)
+  const special = /^db\/(nickname|file-references|dev-rbac)\/(plan|verify|up)$/.exec(command)
   const mode = special?.[2]
   const write = ['db/init', 'db/upgrade'].includes(command) || mode === 'up'
   if (!target || !/^[a-zA-Z0-9_-]{1,64}$/.test(target) || /^(mysql|sys|information_schema|performance_schema)$/i.test(target)) {
@@ -152,7 +153,11 @@ export async function schemaCommand(ctx, command, args) {
     throw new Error('Invalid database arguments. Writes require --confirm=<database>.')
   }
   const { db } = ctx
+  if (special?.[1] === 'dev-rbac' && target !== 'bujiaban_development') {
+    throw new Error('Development RBAC requires MYSQL_DB=bujiaban_development.')
+  }
   if ((await db.one('SELECT DATABASE() AS name')).name !== target) throw new Error('Database selection mismatch.')
+  if (special?.[1] === 'dev-rbac') return devRbacMigration(db, mode)
   if (account) return accountDeletionPlan(db, +id)
   if (special?.[1] === 'nickname') return nicknameMigration(db, mode)
   if (special?.[1] === 'file-references') return fileReferenceMigration(db, mode)

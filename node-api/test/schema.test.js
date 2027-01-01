@@ -21,7 +21,10 @@ import { users } from '../src/management/queries.js'
 import { batch, changeRole, create, remove, update } from '../src/management/commands.js'
 import { runConsole } from '../src/console/index.js'
 import { databasePlan } from '../src/console/schema.js'
+import { exerciseDevRbac } from './fixtures/dev-rbac.js'
 import { exerciseSpaces } from './fixtures/experience-spaces.js'
+
+const devDatabase = 'bujiaban_development'
 
 test('bundled SQL only creates ordered main-database tables and seeds RBAC definitions', async () => {
   const plan = await databasePlan()
@@ -63,12 +66,30 @@ test('db commands fail closed without an explicit target and matching write conf
     [{ MYSQL_DB:'target' }, ['db/file-references/plan','--confirm=target']],
     [{ MYSQL_DB:'target' }, ['db/file-references/verify','--apply']],
     [{ MYSQL_DB:'target' }, ['db/file-references/down','--confirm=target']],
+    [{ MYSQL_DB:devDatabase }, ['db/dev-rbac/up']],
+    [{ MYSQL_DB:devDatabase }, ['db/dev-rbac/up','--confirm=other']],
+    [{ MYSQL_DB:devDatabase }, ['db/dev-rbac/up','--confirm=' + devDatabase,'--force']],
+    [{ MYSQL_DB:devDatabase }, ['db/dev-rbac/plan','--confirm=' + devDatabase]],
+    [{ MYSQL_DB:devDatabase }, ['db/dev-rbac/verify','--apply']],
+    [{ MYSQL_DB:devDatabase }, ['db/dev-rbac/down','--confirm=' + devDatabase]],
     ...['', '0', '-5', '1.1', '2e3', '08', '2147483648', '123 OR 1'].map(id =>
       [{ MYSQL_DB:'target' }, ['db/account-deletion/plan','--id=' + id]]),
     [{ MYSQL_DB:'target' }, ['db/account-deletion/plan']],
     [{ MYSQL_DB:'target' }, ['db/account-deletion/plan','--id=2','--confirm=target']],
     [{ MYSQL_DB:'target' }, ['db/account-deletion/up','--confirm=target']],
   ]) await assert.rejects(runConsole({ env }, args), /MYSQL_DB|arguments/)
+})
+
+test('the development RBAC repair rejects a different configured or selected database', async () => {
+  const db = { one:async () => ({ name:'other' }), transaction:assert.fail, query:assert.fail }
+  for (const target of ['other',devDatabase]) {
+    for (const mode of ['plan','verify','up']) {
+      const args = ['db/dev-rbac/' + mode]
+      if (mode === 'up') args.push('--confirm=' + target)
+      await assert.rejects(runConsole({ db, env:{ MYSQL_DB:target } }, args),
+        target === devDatabase ? /Database selection mismatch/ : /MYSQL_DB/)
+    }
+  }
 })
 
 test('status reads only, and unmanaged, changed or partial history never receives DDL', async () => {
@@ -98,7 +119,8 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
 }, async t => {
   const directory = mkdtempSync(join(tmpdir(),'xrugc-node-schema-'))
   t.after(() => rmSync(directory, { recursive:true, force:true }))
-  const env = { MYSQL_HOST:'127.0.0.1', MYSQL_DB:'schema_fixture', MYSQL_USERNAME:'fixture',
+  // The development-only repair validates DATABASE() even in this disposable container.
+  const env = { MYSQL_HOST:'127.0.0.1', MYSQL_DB:devDatabase, MYSQL_USERNAME:'fixture',
     MYSQL_PASSWORD:randomBytes(24).toString('hex'), MYSQL_SERVER_PUBLIC_KEY:join(directory,'public.pem') }
   const docker = (...args) => execFileSync('docker', args, { encoding:'utf8', timeout:30000, stdio:['ignore','pipe','pipe'],
     env:{ ...process.env, MYSQL_PASSWORD:env.MYSQL_PASSWORD, MYSQL_DATABASE:env.MYSQL_DB, MYSQL_USER:env.MYSQL_USERNAME } }).trim()
@@ -132,6 +154,7 @@ test('isolated MySQL 8.4 initialization, upgrade, authorization and specialist m
     assert.equal(JSON.parse(await run('db/upgrade',confirm)).installed,0)
     await db.query("INSERT INTO user (id,username) VALUES (1,'fixture_one'),(2,'fixture_two')")
     await db.query("INSERT INTO auth_assignment (item_name,user_id) VALUES ('user','1'),('admin','2')")
+    await exerciseDevRbac(t, db, env, directory)
     await t.test('a managed page cannot combine an old count with a concurrent rename', async () => {
       const query = { search:'fixture_one' }
       const reader = {
